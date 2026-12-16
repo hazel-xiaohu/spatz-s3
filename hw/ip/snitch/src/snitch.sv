@@ -2782,12 +2782,16 @@ module snitch import snitch_pkg::*; import riscv_instr::*; #(
       // GMACS.V1 reads xBase via operand A. Bits 11:7 select a vector
       // source, not an integer destination. The single offload includes a
       // store, so scalar memory ordering must extend to its last write ACK.
+      // Range uses two integer sources. Selecting Reg for B also enables
+      // the rs2 scoreboard dependency on the destination/count argument.
+      riscv_instr::GMACS_RANGE,
       riscv_instr::GMACS_V1: begin
         if (RVV && RVF) begin
           write_rd        = 1'b0;
           uses_rd         = 1'b0;
           acc_qvalid_o    = valid_instr && !acc_mem_stall;
           opa_select      = Reg;
+          if (inst_data_i inside {riscv_instr::GMACS_RANGE}) opb_select = Reg;
           acc_register_rd = 1'b0;
           acc_mem_store   = 1'b1;
         end else begin

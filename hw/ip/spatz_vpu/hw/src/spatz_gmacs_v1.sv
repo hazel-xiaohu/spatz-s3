@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// GMACS.V1: one unmasked RVV batch, four shared TCDM ports and four FPnew lanes.
+// Shared GMACS backend. V1 issues one VRF batch. V2 issues one contiguous
+// range, decomposed into strictly serial batches using the same four lanes.
 // S3 contract: VLEN=512, ELEN=64, LMUL=1, 32-bit unsigned element indices.
 // For every active k: X[Li[k]] = fma(-alpha, Lx[k], X[Li[k]]).
 // The caller supplies distinct in-range indices within a batch. Separate batches
@@ -8,7 +9,8 @@ module spatz_gmacs_v1
   import spatz_pkg::*;
   #(parameter type req_t = logic, parameter type rsp_t = logic) (
     input  logic clk_i, rst_ni,
-    input  logic start_i, fp64_i,
+    input  logic start_i, fp64_i, range_i,
+    input  logic [31:0] dest_count_i,
     input  logic [4:0] vl_i, index_reg_i, coeff_reg_i,
     input  logic [31:0] base_i,
     input  logic [63:0] alpha_i,
@@ -48,7 +50,19 @@ module spatz_gmacs_v1
   logic [3:0] drained;
 
   assign busy_o  = active_q;
-  assign done_o  = active_q && (&drained);
+  // An entire range occupies one controller reservation. Only the last
+  // store ACK of the last batch completes the architectural instruction.
+  logic range_q, loading;
+  logic [15:0] left_q;
+  wire executing = active_q && !loading;
+  wire batch_end = executing && (&drained);
+  wire [15:0] rest = left_q - {11'b0,vl_q};
+  wire advance = batch_end && range_q && rest != 0;
+  assign done_o = batch_end && !advance;
+
+  function automatic logic [4:0] clip_vl(input logic [15:0] n, input logic wide);
+    return n > (wide ? 16'd8 : 16'd16) ? (wide ? 5'd8 : 5'd16) : n[4:0];
+  endfunction
   assign fp64_o  = wide_q;
   assign alpha_o = alpha_q;
 
@@ -57,13 +71,15 @@ module spatz_gmacs_v1
   // One 256-bit word holds eight indices or eight FP32/four FP64 coefficients.
   for (genvar s = 0; s < 2; s++) begin : gen_sources
     wire second_word = vl_q > ((s == 1 && wide_q) ? 5'd4 : 5'd8);
-    assign re_o[s] = active_q && (words_q[s] < (second_word ? 2'd2 : 2'd1));
+    assign re_o[s] = active_q && !range_q && (words_q[s] < (second_word ? 2'd2 : 2'd1));
     assign raddr_o[s] = {src_q[s], words_q[s][0]};
   end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       active_q <= 1'b0;
+      range_q  <= 1'b0;
+      left_q   <= '0;
       wide_q   <= 1'b0;
       vl_q     <= '0;
       base_q   <= '0;
@@ -73,26 +89,38 @@ module spatz_gmacs_v1
     end else if (start_i) begin
       active_q <= 1'b1;
       wide_q   <= fp64_i;
-      vl_q     <= vl_i;
-      base_q   <= base_i;
+      range_q  <= range_i;
+      left_q   <= dest_count_i[15:0];
+      vl_q     <= range_i ? clip_vl(dest_count_i[15:0], fp64_i) : vl_i;
+      base_q   <= range_i ? {15'd8, dest_count_i[30:16], 2'b0} : base_i;
       alpha_q  <= alpha_i;
       src_q    <= {coeff_reg_i, index_reg_i};
       words_q  <= '0;
     end else begin
       if (done_o) active_q <= 1'b0;
+      if (advance) begin
+        left_q <= rest;
+        vl_q <= clip_vl(rest, wide_q);
+      end
       for (int s = 0; s < 2; s++)
         if (re_o[s] && rvalid_i[s])
           words_q[s] <= words_q[s] + 1'b1;
     end
   end
 
-  // The counters are also validity bits. Payloads need no reset and are never
-  // consumed until the relevant word has actually been granted.
-  always_ff @(posedge clk_i) begin
-    for (int s = 0; s < 2; s++)
-      if (re_o[s] && rvalid_i[s])
-        src_data_q[s][words_q[s][0]] <= rdata_i[s];
-  end
+  // The loader and the gather/scatter paths use mutually exclusive phases.
+  // They share the physical ports, including all responses. The input bank
+  // is the same storage used by V1, with no ping-pong selection.
+  req_t [3:0] load_req;
+  logic [3:0] load_valid;
+  spatz_gmacs_range #(.req_t(req_t), .rsp_t(rsp_t)) i_range (
+    .clk_i, .rst_ni, .start_i, .range_i, .advance_i(advance),
+    .sources_i(base_i), .wide_i(wide_q), .vl_i(vl_q),
+    .vr_write_i(re_o & rvalid_i), .vr_word_i({words_q[1][0],words_q[0][0]}),
+    .vr_data_i(rdata_i), .data_o(src_data_q), .loading_o(loading),
+    .req_o(load_req), .valid_o(load_valid), .ready_i(req_ready_i),
+    .rsp_i, .rsp_valid_i
+  );
 
   for (genvar p = 0; p < 4; p++) begin : gen_lane
     // Element k = 4*row + p. The maximum VL is 16, hence four entries
@@ -103,8 +131,8 @@ module spatz_gmacs_v1
     wire [4:0] k = {rd_q, p[1:0]};
     wire idx_word = rd_q[1];
     wire val_word = wide_q ? rd_q[0] : rd_q[1];
-    wire have_inputs = (words_q[0] > {1'b0,idx_word}) &&
-                       (words_q[1] > {1'b0,val_word});
+    wire have_inputs = range_q || ((words_q[0] > {1'b0,idx_word}) &&
+                       (words_q[1] > {1'b0,val_word}));
     wire [31:0] index = src_data_q[0][idx_word][32*k[2:0] +: 32];
     wire [63:0] coeff = wide_q ? src_data_q[1][val_word][64*p +: 64] :
                           {32'hffff_ffff, src_data_q[1][val_word][32*k[2:0] +: 32]};
@@ -114,8 +142,8 @@ module spatz_gmacs_v1
     wire [31:0] offset = wide_q ? (index << 3) : (index << 2);
     wire [31:0] gather_addr = base_q + offset;
     wire reads_done = k >= vl_q;
-    wire gathering = active_q && !reads_done && have_inputs;
-    wire scattering = active_q && reads_done && (wr_q < prod_q);
+    wire gathering = executing && !reads_done && have_inputs;
+    wire scattering = executing && reads_done && (wr_q < prod_q);
     wire [31:0] addr = scattering ? addr_q[wr_q[1:0]] : gather_addr;
     wire [63:0] value = scatter_q[wr_q[1:0]];
 
@@ -128,12 +156,13 @@ module spatz_gmacs_v1
       req_o[p].write = scattering;
       req_o[p].strb  = wide_q ? 8'hff : (addr[2] ? 8'hf0 : 8'h0f);
       req_o[p].data  = scattering ? (wide_q ? value : {2{value[31:0]}}) : '0;
+      if (loading) req_o[p] = load_req[p];
     end
-    assign req_valid_o[p] = gathering || scattering;
+    assign req_valid_o[p] = loading ? load_valid[p] : (gathering || scattering);
     wire send_rd = gathering && req_ready_i[p];
     wire send_wr = scattering && req_ready_i[p];
-    wire got_rd  = active_q && rsp_valid_i[p] && (rx_q < rd_q);
-    wire got_wr  = active_q && rsp_valid_i[p] && (rx_q == rd_q) && (ack_q < wr_q);
+    wire got_rd  = executing && rsp_valid_i[p] && (rx_q < rd_q);
+    wire got_wr  = executing && rsp_valid_i[p] && (rx_q == rd_q) && (ack_q < wr_q);
 
     // Bypass 1: a fresh Gather response may enter FPnew in the same cycle.
     // An older buffered element wins. TCDM cannot be backpressured, so retain
@@ -141,7 +170,7 @@ module spatz_gmacs_v1
     wire [63:0] raw = rsp_i[p].data;
     wire [31:0] half_word = addr_q[rx_q[1:0]][2] ? raw[63:32] : raw[31:0];
     wire [63:0] boxed = wide_q ? raw : {32'hffff_ffff, half_word};
-    assign mac_valid_o[p] = active_q && ((mac_q < rx_q) || got_rd);
+    assign mac_valid_o[p] = executing && ((mac_q < rx_q) || got_rd);
     assign x_o[p] = (mac_q < rx_q) ? skid_q[mac_q[1:0]] : boxed;
     assign coeff_o[p] = b_q[mac_q[1:0]];
     wire fire = mac_valid_o[p] && mac_ready_i[p];
@@ -154,17 +183,17 @@ module spatz_gmacs_v1
         b_q[rd_q[1:0]]    <= coeff;
       end
       if (got_rd) skid_q[rx_q[1:0]] <= boxed;
-      if (active_q && result_valid_i[p]) scatter_q[prod_q[1:0]] <= result_i[p];
+      if (executing && result_valid_i[p]) scatter_q[prod_q[1:0]] <= result_i[p];
     end
 
     always_ff @(posedge clk_i or negedge rst_ni) begin
       if (!rst_ni) begin
         rd_q <= '0; rx_q <= '0; mac_q <= '0;
         prod_q <= '0; wr_q <= '0; ack_q <= '0;
-      end else if (start_i) begin
+      end else if (start_i || advance) begin
         rd_q <= '0; rx_q <= '0; mac_q <= '0;
         prod_q <= '0; wr_q <= '0; ack_q <= '0;
-      end else if (active_q) begin
+      end else if (executing) begin
         if (send_rd) rd_q   <= rd_q + 1'b1;
         if (got_rd)  rx_q   <= rx_q + 1'b1;
         if (fire)    mac_q  <= mac_q + 1'b1;
@@ -177,9 +206,10 @@ module spatz_gmacs_v1
     assign drained[p] = reads_done && (ack_q == rd_q);
 
 `ifndef SYNTHESIS
-    always @(posedge clk_i) if (rst_ni && active_q) begin
+    always @(posedge clk_i) if (rst_ni && executing) begin
       assert (ack_q <= wr_q && wr_q <= prod_q && prod_q <= mac_q &&
               mac_q <= rx_q && rx_q <= rd_q && rd_q <= 4);
+      assert (!advance || (ack_q == rd_q && reads_done));
       assert (!rsp_valid_i[p] || got_rd || got_wr);
       assert (!result_valid_i[p] || prod_q < mac_q);
     end

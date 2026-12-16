@@ -670,6 +670,10 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; #(
     spatz_gmacs_v1 #(.req_t(spatz_mem_req_t), .rsp_t(spatz_mem_rsp_t)) i_gmacs (
       .clk_i, .rst_ni,
       .start_i(gm_start), .fp64_i(gm_wide_req), .vl_i(gm_vl),
+      // The low word holds both source offsets. The upper word carries X
+      // and the full range length. Only one request is tracked per range.
+      .range_i(issue_req.data_op inside {riscv_instr::GMACS_RANGE}),
+      .dest_count_i(issue_req.data_arga[63:32]),
       .index_reg_i(issue_req.data_op[24:20]), .coeff_reg_i(issue_req.data_op[11:7]),
       .base_i(issue_req.data_arga[31:0]), .alpha_i(issue_req.data_argb),
       .busy_o(gm_busy), .done_o(gm_done), .fp64_o(gm_wide), .alpha_o(gm_alpha),

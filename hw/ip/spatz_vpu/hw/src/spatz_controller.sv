@@ -249,20 +249,30 @@ module spatz_controller
     .fpu_fmt_mode_i     (fpu_fmt_mode_i   )
   );
 
-  // Decode before the fall-through buffer. This memory-only instruction
-  // has two vector sources and no vd. Treating it as VLXE would allocate
-  // a spurious VRF producer and would interpret indices as byte offsets.
-  wire gm_token = issue_req_i.data_op inside {riscv_instr::GMACS_V1};
-  assign gm_wide_o = (vtype_q.vsew == EW_64);
+  // Intercept both memory-only GMACS commands before normal vector decode.
+  // Range encodes precision in bit 7, independent of the caller's vl/vtype.
+  wire gm_range = issue_req_i.data_op inside {riscv_instr::GMACS_RANGE};
+  wire gm_token = gm_range || (issue_req_i.data_op inside {riscv_instr::GMACS_V1});
+  assign gm_wide_o = gm_range ? issue_req_i.data_op[7] : (vtype_q.vsew == EW_64);
   assign gm_vl_o = vl_q[4:0];
-  wire gm_legal = gm_supported_i && !vtype_q.vill &&
-                  (vtype_q.vsew inside {EW_32, EW_64}) &&
-                  vtype_q.vlmul == LMUL_1 && vstart_q == '0 &&
-                  vl_q <= (gm_wide_o ? 8 : 16) &&
-                  (vl_q == 0 || (issue_req_i.data_arga[1:0] == 0 &&
-                   (!gm_wide_o || !issue_req_i.data_arga[2])));
+  wire v1_ok = !vtype_q.vill && (vtype_q.vsew inside {EW_32, EW_64}) &&
+               vtype_q.vlmul == LMUL_1 && vl_q <= (gm_wide_o ? 8 : 16) &&
+               (vl_q == 0 || (issue_req_i.data_arga[1:0] == 0 &&
+                (!gm_wide_o || !issue_req_i.data_arga[2])));
+
+  // Four-byte offsets into 128 KiB TCDM. Widen before adding lengths to
+  // reject wrapping spans. Indexed X bounds remain a caller obligation.
+  wire [63:0] args = issue_req_i.data_arga;
+  wire [15:0] count = args[47:32];
+  wire [17:0] i_end = {3'b0,args[14:0]} + {2'b0,count};
+  wire [17:0] v_end = {3'b0,args[30:16]} +
+                      (gm_wide_o ? {1'b0,count,1'b0} : {2'b0,count});
+  wire range_ok = !(args[15] || args[31] || args[63]) &&
+                  (count == 0 || ((!gm_wide_o || !(args[16] || args[48])) &&
+                   i_end <= 18'd32768 && v_end <= 18'd32768));
+  wire gm_legal = gm_supported_i && vstart_q == '0 && (gm_range ? range_ok : v1_ok);
   wire gm_accept = issue_valid_i && issue_ready_o && gm_token;
-  assign gm_start_o = gm_accept && gm_legal && (vl_q != 0);
+  assign gm_start_o = gm_accept && gm_legal && (gm_range ? count != 0 : vl_q != 0);
 
   // Decode new instruction if new request arrives
   always_comb begin : proc_decode

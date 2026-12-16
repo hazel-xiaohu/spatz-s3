@@ -78,7 +78,8 @@ module spatz_fpu_sequencer
   assign fs1 = issue_req_i.data_op[15 + FPRRegWidth - 1:15];
   // GMACS.V1 uses the fs3 encoding field for alpha, but transports its
   // full 64 bits on operand B. Port A must retain the integer base address.
-  wire gm_token = issue_req_i.data_op inside {riscv_instr::GMACS_V1};
+  wire range_token = issue_req_i.data_op inside {riscv_instr::GMACS_RANGE};
+  wire gm_token = range_token || (issue_req_i.data_op inside {riscv_instr::GMACS_V1});
   assign fs2 = gm_token ? issue_req_i.data_op[31:27] :
                           issue_req_i.data_op[20 + FPRRegWidth - 1:20];
   assign fs3 = issue_req_i.data_op[27 + FPRRegWidth - 1:27];
@@ -497,6 +498,11 @@ module spatz_fpu_sequencer
     if (use_fs3)
       issue_req_o.data_argc = fpr_rdata[2];
 
+    // Save both RV32 GPRs in operand A before B is used for the full
+    // FP scalar. The same fs2 RAW interlock protects both V1 and Range.
+    if (range_token)
+      issue_req_o.data_arga = {issue_req_i.data_argb[31:0], issue_req_i.data_arga[31:0]};
+
     // Does this instruction write to the FPR?
     issue_req_o.id[5] = use_fd;
 
@@ -658,7 +664,7 @@ module spatz_fpu_sequencer
 `endif
 
     // Count one memory op and one pending store per accepted nonempty
-    // GMACS.V1, never on a stall, illegal format, or zero-VL no-op.
+    // GMACS command (including a complete range), never on stalls or no-ops.
     if (gm_token && issue_ready_i && issue_valid_o && issue_rsp_i.loadstore) begin
       acc_mem_cnt_d     += 1;
       acc_mem_str_cnt_d += 1;
