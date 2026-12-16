@@ -1,0 +1,8 @@
+read_rtlil generic.il
+scc -expect 0
+dfflibmap -liberty ../../eda/cells.lib
+opt_clean
+abc -exe ../../eda/oss-cad-suite/bin/yosys-abc -liberty ../../eda/cells.lib -constr ../../abc.constr -script ../../abc.scr
+clean -purge
+tee -o area3.txt stat -liberty ../../eda/cells.lib
+write_verilog -noattr -noexpr -nodec -simple-lhs sta_net.v

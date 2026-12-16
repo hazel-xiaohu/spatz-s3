@@ -1,0 +1,5 @@
+script read.ys
+synth -flatten -top vector_top -noabc -nofsm -noshare
+clean -purge
+write_rtlil generic.il
+scc -expect 0

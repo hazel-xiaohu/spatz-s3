@@ -1,0 +1,17 @@
+overrides:
+  apb: { path: "hw/ip/apb" }
+  axi: { path: "hw/ip/axi" }
+  axi_riscv_atomics: { path: "hw/ip/axi_riscv_atomics" }
+  axi_stream: { path: "hw/ip/axi_stream" }
+  cluster_icache: { path: "hw/ip/cluster_icache" }
+  common_cells: { path: "hw/ip/common_cells" }
+  common_verification: { path: "hw/ip/common_verification" }
+  fpnew: { path: "hw/ip/fpnew" }
+  fpu_div_sqrt_mvp: { path: "hw/ip/fpu_div_sqrt_mvp" }
+  idma: { path: "hw/ip/idma" }
+  obi: { path: "hw/ip/obi" }
+  register_interface: { path: "hw/ip/register_interface" }
+  riscv-dbg: { path: "hw/ip/riscv-dbg" }
+  scm: { path: "hw/ip/scm" }
+  spatz_vpu: { path: "hw/ip/spatz_vpu" }
+  tech_cells_generic: { path: "hw/ip/tech_cells_generic" }

@@ -1,0 +1,6 @@
+/build/
+/obj_dir/
+/.bender/
+__pycache__/
+*.pyc
+/s3/.preparing

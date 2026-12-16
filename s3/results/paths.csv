@@ -1,0 +1,5 @@
+design,scope,start,end,source_id,destination_id,arrival_ns,setup_or_external_ns,required_period_ns,comb_cells,muxes
+S1_keep_div,global,i_spatz.i_vsldu.i_operation_queue.spill_register_flushable_i.gen_spill_reg.b_full_q ,i_spatz.i_vsldu.i_vrf_req_register.spill_register_flushable_i.gen_spill_reg.a_data_q[50],_2080876_,_2079771_,7.7870665,0.0265243,7.8135908,152,57
+S1_keep_div,reg_to_reg,i_spatz.i_vsldu.i_operation_queue.spill_register_flushable_i.gen_spill_reg.b_full_q ,i_spatz.i_vsldu.i_vrf_req_register.spill_register_flushable_i.gen_spill_reg.a_data_q[50],_2080876_,_2079771_,7.78707,0.02652,7.81359,152,57
+S3,global,issue_req_i[182],i_spatz.i_controller.scoreboard_q[33],issue_req_i[182],_2047139_,6.2876849,0.0264555,6.3141404,116,14
+S3,reg_to_reg,i_spatz.i_vfu.gen_fpu.gen_fpnew[0].i_fpu.gen_operation_groups[4].i_opgroup_block.gen_merged_slice.i_multifmt_slice.gen_num_lanes[1].active_lane.lane_instance.i_fpnew_sdotp_multi_wrapper.i_fpnew_sdotp_multi.sticky_before_add_z_q ,i_spatz.i_vfu.reduction_q[7],_2068585_,_2052072_,5.88355,0.02653,5.91008,117,20

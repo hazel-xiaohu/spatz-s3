@@ -1,0 +1,6 @@
+strash
+&get -n
+&nf -D 5000
+&put
+buffer -p
+stime

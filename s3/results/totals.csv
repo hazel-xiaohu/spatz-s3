@@ -1,0 +1,10 @@
+group,n,stock_met,S3_met,S3_pass,expected_illegal,S3_limit,matched,historical,regressions
+registered,134,127,127,125,2,2,134,134,0
+supplement,16,1,1,1,0,0,16,16,0
+corrected,5,5,5,5,0,0,5,5,0
+unmasked,4,4,4,4,0,0,4,4,0
+maskfull,4,4,4,4,0,0,4,4,0
+width,4,0,0,0,0,4,4,4,0
+extra,3,3,3,3,0,0,3,3,0
+chain,2,2,2,2,0,0,2,2,0
+all,172,146,146,144,2,6,172,172,0

@@ -1,0 +1,7 @@
+read_rtlil generic.il
+read_liberty -lib -ignore_miss_func ../../eda/cells.lib
+dfflibmap -liberty ../../eda/cells.lib
+techmap -map ../../unitmap.v
+hierarchy -check -top vector_top
+check -assert
+tee -o unit.txt stat -liberty ../../eda/cells.lib

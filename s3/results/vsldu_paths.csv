@@ -1,0 +1,7 @@
+tag,group,launches,captures,source,end,arrival_ns,required_period_ns,comb_cells,muxes
+S1_keep_div,vsldu,1641,1641,i_spatz.i_vsldu.i_operation_queue.spill_register_flushable_i.gen_spill_reg.b_full_q,i_spatz.i_vsldu.i_vrf_req_register.spill_register_flushable_i.gen_spill_reg.a_data_q[50],7.7870665,7.8135908,152,57
+S1_keep_div,queue_to_vrf,234,596,i_spatz.i_vsldu.i_operation_queue.spill_register_flushable_i.gen_spill_reg.b_full_q,i_spatz.i_vsldu.i_vrf_req_register.spill_register_flushable_i.gen_spill_reg.a_data_q[50],7.7870665,7.8135908,152,57
+S1_keep_div,original_pair,1,1,i_spatz.i_vsldu.i_operation_queue.spill_register_flushable_i.gen_spill_reg.b_full_q,i_spatz.i_vsldu.i_vrf_req_register.spill_register_flushable_i.gen_spill_reg.a_data_q[50],7.7870665,7.8135908,152,57
+S3,vsldu,1641,1641,i_spatz.i_vsldu.i_operation_queue.spill_register_flushable_i.gen_spill_reg.b_full_q,i_spatz.i_vsldu.shift_overflow_q[8],2.7062979,2.7352657,47,2
+S3,queue_to_vrf,234,596,i_spatz.i_vsldu.i_operation_queue.spill_register_flushable_i.gen_spill_reg.b_full_q,i_spatz.i_vsldu.i_vrf_req_register.spill_register_flushable_i.gen_spill_reg.a_data_q[82],2.6896429,2.7186036,52,11
+S3,original_pair,1,1,i_spatz.i_vsldu.i_operation_queue.spill_register_flushable_i.gen_spill_reg.b_full_q,i_spatz.i_vsldu.i_vrf_req_register.spill_register_flushable_i.gen_spill_reg.a_data_q[50],2.6589949,2.6879556,54,9
