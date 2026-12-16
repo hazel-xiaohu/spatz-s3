@@ -1,8 +1,8 @@
-# Spatz S3 + GmacS V2 Range
+# Spatz S3 + GmacS V3.1 Range
 
-本分支从干净版 V1 提交 `78c22501ae` 派生，增加直接读取原始 Li/Lx 的单缓冲流式区间指令。参见 [V2 Range 接口和设计](v2/README.md) 和 [C 接口](v2/gmacs_range.h)。
+V3.1 基于 V3 的 Li/Lx 双缓冲。四路 Scatter 全部确认且预取数据齐备时，在最后一笔 ACK 的采样边沿交换缓冲区。下一批 Gather 最早在次周期发出。沿用 [Range 指令及验证](v2/README.md) 和 [C 接口](v2/gmacs_range.h)，V2 程序可直接运行。
 
-原 V1 基于原生 S3 的提交 `2eff86a`，加入基础融合指令。请先阅读 [指令定义与验证](v1/README.md)、[优化的 C intrinsic](v1/INTRINSICS.md) 和 [逐文件修改清单](v1/CHANGES.md)。以下综合数据及 s3/results 均为历史基线，未包含 GmacS V1 或 V2 的面积或时序。
+原 V1 基于原生 S3 的提交 `2eff86a`，加入基础融合指令。请先阅读 [指令定义与验证](v1/README.md)、[优化的 C intrinsic](v1/INTRINSICS.md) 和 [逐文件修改清单](v1/CHANGES.md)。以下综合数据及 s3/results 均为历史基线，未包含 GmacS V1、V2、V3 或 V3.1 的面积或时序。
 
 本仓库保存完整 Spatz 硬件源码快照。基于 Spatz 2972061d 与 Spatz VPU 3e39bfef，采用 S1_keep_div 的浮点流水配置和 S3 的 VSLDU 组合逻辑。处理器采用 RV32，VLEN 为 512 位，ELEN 为 64 位，有 4 个浮点单元和 4 个 64 位存储端口。
 

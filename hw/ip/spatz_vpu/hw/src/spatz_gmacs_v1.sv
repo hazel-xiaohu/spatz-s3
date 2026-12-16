@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Shared GMACS backend. V1 issues one VRF batch. V2 issues one contiguous
-// range, decomposed into strictly serial batches using the same four lanes.
+// V1 issues a single VRF batch. V3 uses the V2 Range encoding and
+// overlaps Li/Lx reads only. Gather, MAC and Scatter never cross batches.
 // S3 contract: VLEN=512, ELEN=64, LMUL=1, 32-bit unsigned element indices.
 // For every active k: X[Li[k]] = fma(-alpha, Lx[k], X[Li[k]]).
 // The caller supplies distinct in-range indices within a batch. Separate batches
@@ -55,10 +55,17 @@ module spatz_gmacs_v1
   logic range_q, loading;
   logic [15:0] left_q;
   wire executing = active_q && !loading;
-  wire batch_end = executing && (&drained);
   wire [15:0] rest = left_q - {11'b0,vl_q};
-  wire advance = batch_end && range_q && rest != 0;
-  assign done_o = batch_end && !advance;
+  wire prefetch = executing && range_q && rest != 0;
+  logic filled;
+  // Do not retire a batch until its stores are visible. If the next
+  // bank is late, hold the drained lanes until the last input response.
+  // V3.1: only a non-final Range batch may switch banks on the ACK
+  // edge itself. Keep instruction retirement off the response path so
+  // V1, single-batch Range and the last batch retain their original timing.
+  logic [3:0] drained_on_edge;
+  wire advance = prefetch && filled && (&drained_on_edge);
+  assign done_o = executing && !prefetch && (&drained);
 
   function automatic logic [4:0] clip_vl(input logic [15:0] n, input logic wide);
     return n > (wide ? 16'd8 : 16'd16) ? (wide ? 5'd8 : 5'd16) : n[4:0];
@@ -108,18 +115,19 @@ module spatz_gmacs_v1
     end
   end
 
-  // The loader and the gather/scatter paths use mutually exclusive phases.
-  // They share the physical ports, including all responses. The input bank
-  // is the same storage used by V1, with no ping-pong selection.
   req_t [3:0] load_req;
-  logic [3:0] load_valid;
+  logic [3:0] load_valid, load_ready, load_pending, load_rsp;
+  // The loader owns the current VL only during the initial fill.
+  // A partial last batch must not cause an out-of-range speculative read.
+  wire [4:0] fill_vl = loading ? vl_q : clip_vl(rest, wide_q);
   spatz_gmacs_range #(.req_t(req_t), .rsp_t(rsp_t)) i_range (
-    .clk_i, .rst_ni, .start_i, .range_i, .advance_i(advance),
-    .sources_i(base_i), .wide_i(wide_q), .vl_i(vl_q),
+    .clk_i, .rst_ni, .start_i, .range_i, .advance_i(advance), .prefetch_i(prefetch),
+    .sources_i(base_i), .wide_i(wide_q), .vl_i(fill_vl),
     .vr_write_i(re_o & rvalid_i), .vr_word_i({words_q[1][0],words_q[0][0]}),
     .vr_data_i(rdata_i), .data_o(src_data_q), .loading_o(loading),
-    .req_o(load_req), .valid_o(load_valid), .ready_i(req_ready_i),
-    .rsp_i, .rsp_valid_i
+    .req_o(load_req), .valid_o(load_valid), .ready_i(load_ready),
+    .filled_o(filled), .pending_o(load_pending),
+    .rsp_i, .rsp_valid_i(load_rsp)
   );
 
   for (genvar p = 0; p < 4; p++) begin : gen_lane
@@ -143,7 +151,12 @@ module spatz_gmacs_v1
     wire [31:0] gather_addr = base_q + offset;
     wire reads_done = k >= vl_q;
     wire gathering = executing && !reads_done && have_inputs;
-    wire scattering = executing && reads_done && (wr_q < prod_q);
+    // Fixed order per port: current X reads, next Li/Lx reads, current
+    // X writes. A blocked request therefore cannot change owner. Different
+    // ports progress independently, with no global barrier between groups.
+    wire use_load = loading || (prefetch && reads_done && load_valid[p]);
+    wire scattering = executing && reads_done && !use_load && (wr_q < prod_q);
+    assign load_ready[p] = use_load && req_ready_i[p];
     wire [31:0] addr = scattering ? addr_q[wr_q[1:0]] : gather_addr;
     wire [63:0] value = scatter_q[wr_q[1:0]];
 
@@ -156,13 +169,18 @@ module spatz_gmacs_v1
       req_o[p].write = scattering;
       req_o[p].strb  = wide_q ? 8'hff : (addr[2] ? 8'hf0 : 8'h0f);
       req_o[p].data  = scattering ? (wide_q ? value : {2{value[31:0]}}) : '0;
-      if (loading) req_o[p] = load_req[p];
+      if (use_load) req_o[p] = load_req[p];
     end
-    assign req_valid_o[p] = loading ? load_valid[p] : (gathering || scattering);
+    assign req_valid_o[p] = use_load ? load_valid[p] : (gathering || scattering);
     wire send_rd = gathering && req_ready_i[p];
     wire send_wr = scattering && req_ready_i[p];
     wire got_rd  = executing && rsp_valid_i[p] && (rx_q < rd_q);
-    wire got_wr  = executing && rsp_valid_i[p] && (rx_q == rd_q) && (ack_q < wr_q);
+    // TCDM responds in request order on each port. A pending Li/Lx
+    // read can coexist with outstanding X reads or writes. Route exactly
+    // one response to the oldest group, including on simultaneous grants.
+    assign load_rsp[p] = rsp_valid_i[p] && !got_rd && load_pending[p];
+    wire got_wr = executing && rsp_valid_i[p] && !got_rd &&
+                  !load_pending[p] && (ack_q < wr_q);
 
     // Bypass 1: a fresh Gather response may enter FPnew in the same cycle.
     // An older buffered element wins. TCDM cannot be backpressured, so retain
@@ -205,12 +223,24 @@ module spatz_gmacs_v1
     // No early completion on the final grant. Wait for every store response.
     assign drained[p] = reads_done && (ack_q == rd_q);
 
+    // got_wr qualifies a real, in-order Scatter response, never a grant
+    // or an input/Gather response. Precompute the one-ACK-left condition
+    // independently of the return path. On advance the counters reset at
+    // this edge, so the next Gather can only issue in the following cycle.
+    wire last_ack = got_wr && (ack_q + 3'd1 == rd_q);
+    assign drained_on_edge[p] = drained[p] || (reads_done && last_ack);
+
 `ifndef SYNTHESIS
     always @(posedge clk_i) if (rst_ni && executing) begin
       assert (ack_q <= wr_q && wr_q <= prod_q && prod_q <= mac_q &&
               mac_q <= rx_q && rx_q <= rd_q && rd_q <= 4);
-      assert (!advance || (ack_q == rd_q && reads_done));
-      assert (!rsp_valid_i[p] || got_rd || got_wr);
+      // The final ACK may be arriving now. No earlier store, pending
+      // request or unconsumed MAC result may survive the bank switch.
+      assert (!advance || (reads_done && wr_q == rd_q &&
+              ack_q + {2'b0, got_wr} == wr_q && !req_valid_o[p]));
+      assert (!(advance && done_o));
+      assert (!rsp_valid_i[p] || got_rd || load_rsp[p] || got_wr);
+      assert (!advance || filled);
       assert (!result_valid_i[p] || prod_q < mac_q);
     end
 `endif

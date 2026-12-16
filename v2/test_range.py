@@ -86,7 +86,7 @@ def fixture(d, bits, shift):
                 be = 255 if bits == 64 else (240 if addr & 4 else 15)
                 for we in (0, 1):
                     updates[k % 4, addr, we, be] += 1
-            batches.append((inputs, updates))
+            batches.append((inputs, updates, offset == 0))
     payload[1792] = ('golden', pack(x))
     data = bytearray(3072)
     for off, (_, content) in payload.items():
@@ -101,20 +101,34 @@ def fixture(d, bits, shift):
 
 
 def audit(d, requests, batches):
-    cursor, prev = 0, -1
-    for index, phases in enumerate(batches):
-        for expected in phases:
-            length = sum(expected.values())
-            rows = requests[cursor:cursor+length]
+    # Inputs occupy [0, 592), X starts at 640. Separate the two ordered
+    # streams so Li/Lx for batch b+1 may overlap X for b. Check the exact
+    # port, address and byte enables, not just the total request count.
+    streams = [[r for r in requests if (int(r[2], 16) >= 640) == kind]
+               for kind in (0, 1)]
+    cursor = [0, 0]
+    first, last, overlap = -1, -1, 0
+    for index, (inputs, updates, new_cmd) in enumerate(batches):
+        intervals = []
+        for kind, expected in enumerate((inputs, updates)):
+            pos = cursor[kind]
+            cursor[kind] += sum(expected.values())
+            rows = streams[kind][pos:cursor[kind]]
             actual = Counter((int(p), int(a, 16), int(we), int(be, 16))
                              for _, p, a, we, be, _ in rows)
             require(actual == expected, (d, index, actual-expected, expected-actual))
-            # All reads for this batch precede its first Gather. A new input
-            # transfer must follow the last store of the preceding batch.
-            require(int(rows[0][0]) > prev, (d, index, prev))
-            prev = int(rows[-1][0])
-            cursor += length
-    require(cursor == len(requests), (d, cursor, len(requests)))
+            intervals.append((int(rows[0][0]), int(rows[-1][0])))
+        (lo, hi), (begin, end) = intervals
+        require(begin > max(last, hi), (d, index, 'early X', intervals))
+        if new_cmd:
+            require(lo > last, (d, index, 'cross-command prefetch'))
+        else:
+            require(lo > first, (d, index, 'more than one batch ahead'))
+            overlap += lo < last
+        first, last = begin, end
+    require(cursor == list(map(len, streams)), (d, cursor))
+    require(not batches or overlap > 0, (d, 'no prefetch observed'))
+    return overlap
 
 
 def run(job):
@@ -172,10 +186,9 @@ main:
         require(rc == 0 and '[SUCCESS]' in log and 'Illegal Instruction' not in log, (d, log))
         require(len(ops) == len(counts) and all((op >> 7 & 1) == (bits == 64)
                 for op in ops), (d, len(ops), counts))
-    if name != 'mixed':
-        audit(d, requests, batches)
+    overlap = audit(d, requests, batches) if name != 'mixed' else 0
     print(name, 'PASS', len(ops), len(batches), len(requests), flush=True)
-    return [name, len(ops), len(batches), sum(counts), len(requests)]
+    return [name, len(ops), len(batches), sum(counts), len(requests), overlap]
 
 
 patterns()
@@ -190,6 +203,6 @@ with ThreadPoolExecutor(max_workers=8) as pool:
     results = list(pool.map(run, jobs))
 with (work / 'range.csv').open('w', newline='') as f:
     writer = csv.writer(f)
-    writer.writerow(['case', 'range_words', 'batches', 'updates', 'tcdm_requests'])
+    writer.writerow(['case', 'range_words', 'batches', 'updates', 'tcdm_requests', 'overlapped_fills'])
     writer.writerows(results)
 print('All Range tests passed:', work / 'range.csv')
