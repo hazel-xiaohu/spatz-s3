@@ -76,7 +76,11 @@ module spatz_fpu_sequencer
   logic [FPRRegWidth-1:0] fd, fs1, fs2, fs3;
   assign fd  = issue_req_i.data_op[7 + FPRRegWidth - 1:7];
   assign fs1 = issue_req_i.data_op[15 + FPRRegWidth - 1:15];
-  assign fs2 = issue_req_i.data_op[20 + FPRRegWidth - 1:20];
+  // GMACS.V1 uses the fs3 encoding field for alpha, but transports its
+  // full 64 bits on operand B. Port A must retain the integer base address.
+  wire gm_token = issue_req_i.data_op inside {riscv_instr::GMACS_V1};
+  assign fs2 = gm_token ? issue_req_i.data_op[31:27] :
+                          issue_req_i.data_op[20 + FPRRegWidth - 1:20];
   assign fs3 = issue_req_i.data_op[27 + FPRRegWidth - 1:27];
 
   /////////////////////
@@ -177,7 +181,8 @@ module spatz_fpu_sequencer
   always_comb begin
     // We are not reading any operands
     use_fs1 = 1'b0;
-    use_fs2 = 1'b0;
+    // This also interlocks against pending FLW/FLD and scalar FP producers.
+    use_fs2 = gm_token;
     use_fs3 = 1'b0;
     use_fd  = 1'b0;
     use_rd  = 1'b0;
@@ -652,6 +657,12 @@ module spatz_fpu_sequencer
     mem_pid    = fp_lsu_mem_rsp_i.id;
 `endif
 
+    // Count one memory op and one pending store per accepted nonempty
+    // GMACS.V1, never on a stall, illegal format, or zero-VL no-op.
+    if (gm_token && issue_ready_i && issue_valid_o && issue_rsp_i.loadstore) begin
+      acc_mem_cnt_d     += 1;
+      acc_mem_str_cnt_d += 1;
+    end
     if ((is_vector_load || is_vector_store) && issue_ready_i && issue_valid_o)
       acc_mem_cnt_d += 1;
     if (spatz_mem_finished_i)

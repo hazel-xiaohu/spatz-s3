@@ -19,6 +19,14 @@ module spatz_vfu
     input  logic             clk_i,
     input  logic             rst_ni,
     input  logic [31:0]      hart_id_i,
+    // GMACS.V1 temporarily owns the four existing FPnew lanes. Its memory
+    // stream uses scalar FMADD per lane and has no VRF destination.
+    input  logic gm_busy_i, gm_wide_i,
+    input  logic [63:0] gm_alpha_i,
+    input  logic [3:0][63:0] gm_coeff_i, gm_x_i,
+    input  logic [3:0] gm_valid_i,
+    output logic [3:0] gm_ready_o, gm_result_valid_o,
+    output logic [3:0][63:0] gm_result_o,
     // Spatz req
     input  spatz_req_t       spatz_req_i,
     input  logic             spatz_req_valid_i,
@@ -1883,6 +1891,22 @@ assign vfcmp_result_accepted = result_tag.is_cmp && fu_word_complete && result_r
       localparam fpu_implementation_t FPUImpl = (FDivSqrt && (!divsqrt_is_shared || fpu == 0)) ? FPUImplementation : without_divsqrt(FPUImplementation);
 
 
+      // Operand order is {C,B,A}. Flipping only the sign of alpha gives
+      // C - alpha*B with a single rounding. Box narrow scalar operands to
+      // prevent the FPnew scalar input checker from treating them as NaN.
+      logic [63:0] gm_neg_alpha;
+      logic [63:0] fp_raw;
+      logic fp_valid;
+      assign gm_neg_alpha = gm_wide_i ? {~gm_alpha_i[63], gm_alpha_i[62:0]} :
+                                {32'hffff_ffff, ~gm_alpha_i[31], gm_alpha_i[30:0]};
+      assign gm_ready_o[fpu]        = gm_busy_i && fpu_in_ready_d;
+      assign gm_result_o[fpu]       = fp_raw;
+      assign gm_result_valid_o[fpu] = gm_busy_i && fp_valid;
+
+      // Never dispatch a bypass result into native reduction/VRF writeback.
+      // In native mode all data, valid and ready paths are unchanged.
+      assign int_fpu_result_valid = !gm_busy_i && fp_valid;
+      assign fpu_result[fpu*ELEN +: ELEN] = fp_raw;
       fpnew_top #(
         .Features                   (FPUFeatures           ),
         .Implementation             (FPUImpl               ),
@@ -1894,22 +1918,23 @@ assign vfcmp_result_accepted = result_tag.is_cmp && fu_word_complete && result_r
         .hart_id_i     ({hart_id_i[31-$clog2(N_FPU):0], fpu[$clog2(N_FPU)-1:0]}),
         .flush_i       (1'b0                                                   ),
         .busy_o        (fpu_busy_d[fpu]                                        ),
-        .operands_i    ({fpu_operand3_q, fpu_operand2_q, fpu_operand1_q}       ),
+        .operands_i    (gm_busy_i ? {gm_x_i[fpu], gm_coeff_i[fpu], gm_neg_alpha} :
+                           {fpu_operand3_q, fpu_operand2_q, fpu_operand1_q}),
         // Only the FPU0 executes scalar instructions
-        .in_valid_i    (fpu_in_valid_q                                         ),
+        .in_valid_i    (gm_busy_i ? gm_valid_i[fpu] : fpu_in_valid_q),
         .in_ready_o    (fpu_in_ready_d                                         ),
-        .op_i          (fpu_op_q                                               ),
-        .src_fmt_i     (fpu_src_fmt_q                                          ),
-        .dst_fmt_i     (fpu_dst_fmt_q                                          ),
+        .op_i          (gm_busy_i ? fpnew_pkg::FMADD : fpu_op_q),
+        .src_fmt_i     (gm_busy_i ? (gm_wide_i ? fpnew_pkg::FP64 : fpnew_pkg::FP32) : fpu_src_fmt_q),
+        .dst_fmt_i     (gm_busy_i ? (gm_wide_i ? fpnew_pkg::FP64 : fpnew_pkg::FP32) : fpu_dst_fmt_q),
         .int_fmt_i     (fpu_int_fmt_q                                          ),
-        .vectorial_op_i(fpu_vectorial_op_q                                     ),
-        .op_mod_i      (fpu_op_mode_q                                          ),
+        .vectorial_op_i(gm_busy_i ? 1'b0 : fpu_vectorial_op_q),
+        .op_mod_i      (gm_busy_i ? 1'b0 : fpu_op_mode_q),
         .tag_i         (input_tag_q                                            ),
         .simd_mask_i   ('1                                                     ),
-        .rnd_mode_i    (rm_q                                                   ),
-        .result_o      (fpu_result[fpu*ELEN +: ELEN]                           ),
-        .out_valid_o   (int_fpu_result_valid                                   ),
-        .out_ready_i   (fpu_result_ready                                       ),
+        .rnd_mode_i    (gm_busy_i ? fpnew_pkg::RNE : rm_q),
+        .result_o      (fp_raw),
+        .out_valid_o   (fp_valid),
+        .out_ready_i   (gm_busy_i || fpu_result_ready),
         .status_o      (fpu_status_d[fpu]                                      ),
         .tag_o         (tag                                                    )
       );
@@ -1919,6 +1944,10 @@ assign vfcmp_result_accepted = result_tag.is_cmp && fu_word_complete && result_r
       end: gen_fpu_tag
     end : gen_fpnew
   end: gen_fpu else begin: gen_no_fpu
+    // No FPnew path exists in this configuration. The controller rejects V1.
+    assign gm_ready_o        = '0;
+    assign gm_result_valid_o = '0;
+    assign gm_result_o       = '0;
     assign is_fpu_busy      = 1'b0;
     assign fpu_in_ready     = '0;
     assign fpu_result       = '0;

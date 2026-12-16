@@ -60,4 +60,6 @@ sources:
     # Level 4
     - hw/src/spatz_controller.sv
     # Level 5
+    # GMACS.V1 shares the S3 memory and FPU interfaces.
+    - hw/src/spatz_gmacs_v1.sv
     - hw/src/spatz.sv

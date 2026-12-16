@@ -153,6 +153,28 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; #(
   logic             resp_valid;
   logic             resp_ready;
 
+  // GMACS.V1 admission and shared FPnew links. The compiler-visible unit
+  // is a single memory operation. No architectural vector result is allocated.
+  logic gm_busy, gm_start, gm_done, gm_wide, gm_wide_req;
+  logic [4:0] gm_vl;
+  logic [63:0] gm_alpha;
+  logic [3:0][63:0] gm_b, gm_c, gm_result;
+  logic [3:0] gm_mac_valid, gm_mac_ready, gm_result_valid;
+  logic [1:0] gm_re;
+  vrf_addr_t [1:0] gm_ra;
+  // V1 is defined for the S3 4x64-bit TCDM and 256-bit VRF word layout.
+  // Other configurations must reject this word instead of truncating operands.
+`ifdef DOUBLE_BW
+  localparam bit GmSupported = 1'b0;
+`elsif VENTAGLIO
+  localparam bit GmSupported = 1'b0;
+`elsif MEMPOOL_SPATZ
+  localparam bit GmSupported = 1'b0;
+`else
+  localparam bit GmSupported = FPU && RVD && N_FPU == 4 && ELEN == 64 &&
+                               NrMemPorts == 4 && VLEN == 512 && VRFWordWidth == 256;
+`endif
+
   // Did we finish a memory request?
   logic fp_lsu_mem_finished;
   logic fp_lsu_mem_str_finished;
@@ -242,6 +264,23 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; #(
   logic      [NrReadPorts-1:0]  vrf_re;
   vrf_data_t [NrReadPorts-1:0]  vrf_rdata;
   logic      [NrReadPorts-1:0]  vrf_rvalid;
+
+  // Use the physical VLSU ports for Li/Lx only. Preserve normal scoreboard
+  // gating for all other readers and isolate grants from the idle native LSU.
+  vrf_addr_t [NrReadPorts-1:0] selected_ra;
+  logic [NrReadPorts-1:0] selected_re;
+  always_comb begin
+    selected_ra = vrf_raddr;
+    selected_re = vrf_re;
+`ifndef DOUBLE_BW
+    if (gm_busy) begin
+      selected_ra[VLSU_VS2_RD] = gm_ra[0];
+      selected_ra[VLSU_VD_RD]  = gm_ra[1];
+      selected_re[VLSU_VS2_RD] = gm_re[0];
+      selected_re[VLSU_VD_RD]  = gm_re[1];
+    end
+`endif
+  end
 `ifdef VENTAGLIO
   logic      [NrReadPorts-1:0]  vrf_vtl_redirect_read;
 
@@ -282,8 +321,8 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; #(
     .fpu_buf_usage_i (vfu_buf_usage ),
   `endif
     // Read Ports
-    .raddr_i         (vrf_raddr     ),
-    .re_i            (vrf_re        ),
+    .raddr_i         (selected_ra   ),
+    .re_i            (selected_re   ),
     .rdata_o         (vrf_rdata     ),
     .rvalid_o        (vrf_rvalid    )
 `ifdef VENTAGLIO
@@ -323,6 +362,12 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; #(
     .spatz_issue_rsp_t(spatz_issue_rsp_t       ),
     .spatz_rsp_t      (spatz_rsp_t             )
   ) i_controller (
+    // V1 snapshots VL/SEW on the accepting edge; busy blocks younger issue.
+    .gm_supported_i   (GmSupported     ),
+    .gm_busy_i        (gm_busy         ),
+    .gm_start_o       (gm_start        ),
+    .gm_wide_o        (gm_wide_req     ),
+    .gm_vl_o          (gm_vl           ),
     .clk_i            (clk_i           ),
     .rst_ni           (rst_ni          ),
     // X-intf
@@ -516,6 +561,16 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; #(
   spatz_vfu #(
     .FPUImplementation(FPUImplementation)
   ) i_vfu (
+    // The same four FPnew units serve standard RVV and the bypass stream.
+    .gm_busy_i        (gm_busy         ),
+    .gm_wide_i        (gm_wide         ),
+    .gm_alpha_i       (gm_alpha        ),
+    .gm_coeff_i       (gm_b            ),
+    .gm_x_i           (gm_c            ),
+    .gm_valid_i       (gm_mac_valid    ),
+    .gm_ready_o       (gm_mac_ready    ),
+    .gm_result_valid_o(gm_result_valid ),
+    .gm_result_o      (gm_result       ),
     .clk_i            (clk_i                                                   ),
     .rst_ni           (rst_ni                                                  ),
     .hart_id_i        (hart_id_i                                               ),
@@ -555,6 +610,14 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; #(
   //////////
 
 `ifdef DOUBLE_BW
+  // The optional double-bandwidth configuration has different VRF ports.
+  // It has no V1 owner; its VLSU wiring below is unmodified.
+  assign gm_busy = 1'b0;
+  assign gm_mac_valid = '0;
+  assign gm_wide = '0;
+  assign gm_alpha = '0;
+  assign gm_b = '0;
+  assign gm_c = '0;
   spatz_doublebw_vlsu #(
     .NrMemPorts      (NrMemPorts      ),
     .spatz_mem_req_t (spatz_mem_req_t ),
@@ -595,6 +658,47 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; #(
     .spatz_mem_str_finished_o(spatz_mem_str_finished                               )
   );
 `else
+  // A whole-command reservation avoids mixing untagged memory responses.
+  // The exclusive owner stays selected until the last accepted write returns.
+  spatz_mem_req_t [NrMemPorts-1:0] native_req;
+  logic [NrMemPorts-1:0] native_valid;
+  logic native_finished, native_store;
+  spatz_mem_req_t [3:0] gm_req;
+  logic [3:0] gm_req_valid;
+
+  if (GmSupported) begin : gen_gmacs_v1
+    spatz_gmacs_v1 #(.req_t(spatz_mem_req_t), .rsp_t(spatz_mem_rsp_t)) i_gmacs (
+      .clk_i, .rst_ni,
+      .start_i(gm_start), .fp64_i(gm_wide_req), .vl_i(gm_vl),
+      .index_reg_i(issue_req.data_op[24:20]), .coeff_reg_i(issue_req.data_op[11:7]),
+      .base_i(issue_req.data_arga[31:0]), .alpha_i(issue_req.data_argb),
+      .busy_o(gm_busy), .done_o(gm_done), .fp64_o(gm_wide), .alpha_o(gm_alpha),
+      .raddr_o(gm_ra), .re_o(gm_re),
+      .rdata_i({vrf_rdata[VLSU_VD_RD], vrf_rdata[VLSU_VS2_RD]}),
+      .rvalid_i({vrf_rvalid[VLSU_VD_RD], vrf_rvalid[VLSU_VS2_RD]}),
+      .req_o(gm_req), .req_valid_o(gm_req_valid), .req_ready_i(spatz_mem_req_ready_i),
+      .rsp_i(spatz_mem_rsp_i), .rsp_valid_i(spatz_mem_rsp_valid_i),
+      .coeff_o(gm_b), .x_o(gm_c), .mac_valid_o(gm_mac_valid),
+      .mac_ready_i(gm_mac_ready), .result_valid_i(gm_result_valid), .result_i(gm_result)
+    );
+  end else begin : gen_gm_disabled
+    assign gm_busy = 1'b0;
+    assign gm_done = 1'b0;
+    assign gm_req = '0;
+    assign gm_req_valid = '0;
+    assign gm_re = '0;
+    assign gm_ra = '0;
+    assign gm_mac_valid = '0;
+    assign gm_wide = '0;
+    assign gm_alpha = '0;
+    assign gm_b = '0;
+    assign gm_c = '0;
+  end
+  assign spatz_mem_req_o         = gm_busy ? gm_req : native_req;
+  assign spatz_mem_req_valid_o   = gm_busy ? gm_req_valid : native_valid;
+  assign spatz_mem_finished      = native_finished || gm_done;
+  assign spatz_mem_str_finished  = native_store || gm_done;
+
   spatz_vlsu #(
     .NrMemPorts      (NrMemPorts      ),
     .spatz_mem_req_t (spatz_mem_req_t ),
@@ -619,16 +723,16 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; #(
     .vrf_raddr_o             ({vrf_raddr[VLSU_VS2_RD],  vrf_raddr[VLSU_VD_RD] }    ),
     .vrf_re_o                ({sb_re[VLSU_VS2_RD],      sb_re[VLSU_VD_RD]     }    ),
     .vrf_rdata_i             ({vrf_rdata[VLSU_VS2_RD],  vrf_rdata[VLSU_VD_RD] }    ),
-    .vrf_rvalid_i            ({vrf_rvalid[VLSU_VS2_RD], vrf_rvalid[VLSU_VD_RD]}    ),
+    .vrf_rvalid_i             (gm_busy ? '0 : {vrf_rvalid[VLSU_VS2_RD], vrf_rvalid[VLSU_VD_RD]}),
     .vrf_id_o                ({sb_id[SB_VLSU_VD_WD],    sb_id[VLSU_VS2_RD],    sb_id[VLSU_VD_RD]}),
     // Interface Memory
-    .spatz_mem_req_o         (spatz_mem_req_o                                      ),
-    .spatz_mem_req_valid_o   (spatz_mem_req_valid_o                                ),
-    .spatz_mem_req_ready_i   (spatz_mem_req_ready_i                                ),
+    .spatz_mem_req_o          (native_req),
+    .spatz_mem_req_valid_o    (native_valid),
+    .spatz_mem_req_ready_i    (gm_busy ? '0 : spatz_mem_req_ready_i),
     .spatz_mem_rsp_i         (spatz_mem_rsp_i                                      ),
-    .spatz_mem_rsp_valid_i   (spatz_mem_rsp_valid_i                                ),
-    .spatz_mem_finished_o    (spatz_mem_finished                                   ),
-    .spatz_mem_str_finished_o(spatz_mem_str_finished                               )
+    .spatz_mem_rsp_valid_i    (gm_busy ? '0 : spatz_mem_rsp_valid_i),
+    .spatz_mem_finished_o     (native_finished),
+    .spatz_mem_str_finished_o (native_store)
   );
 `endif
 

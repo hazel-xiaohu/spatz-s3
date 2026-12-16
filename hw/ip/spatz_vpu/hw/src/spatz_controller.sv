@@ -28,6 +28,13 @@ module spatz_controller
   ) (
     input  logic                                   clk_i,
     input  logic                                   rst_ni,
+    // GMACS.V1 bypasses the normal execution queues. V1 reserves all
+    // resources only after older vector operations have drained.
+    input  logic gm_supported_i,
+    input  logic gm_busy_i,
+    output logic gm_start_o,
+    output logic gm_wide_o,
+    output logic [4:0] gm_vl_o,
     // Snitch Issue
     input  logic                                   issue_valid_i,
     output logic                                   issue_ready_o,
@@ -242,13 +249,28 @@ module spatz_controller
     .fpu_fmt_mode_i     (fpu_fmt_mode_i   )
   );
 
+  // Decode before the fall-through buffer. This memory-only instruction
+  // has two vector sources and no vd. Treating it as VLXE would allocate
+  // a spurious VRF producer and would interpret indices as byte offsets.
+  wire gm_token = issue_req_i.data_op inside {riscv_instr::GMACS_V1};
+  assign gm_wide_o = (vtype_q.vsew == EW_64);
+  assign gm_vl_o = vl_q[4:0];
+  wire gm_legal = gm_supported_i && !vtype_q.vill &&
+                  (vtype_q.vsew inside {EW_32, EW_64}) &&
+                  vtype_q.vlmul == LMUL_1 && vstart_q == '0 &&
+                  vl_q <= (gm_wide_o ? 8 : 16) &&
+                  (vl_q == 0 || (issue_req_i.data_arga[1:0] == 0 &&
+                   (!gm_wide_o || !issue_req_i.data_arga[2])));
+  wire gm_accept = issue_valid_i && issue_ready_o && gm_token;
+  assign gm_start_o = gm_accept && gm_legal && (vl_q != 0);
+
   // Decode new instruction if new request arrives
   always_comb begin : proc_decode
     decoder_req       = '0;
     decoder_req_valid = 1'b0;
 
     // Decode new instruction if one is received and spatz is ready
-    if (issue_valid_i && issue_ready_o) begin
+    if (issue_valid_i && issue_ready_o && !gm_token) begin
       decoder_req.instr = issue_req_i.data_op;
       decoder_req.rs1   = issue_req_i.data_arga;
       decoder_req.rs2   = issue_req_i.data_argb;
@@ -987,10 +1009,16 @@ module spatz_controller
     issue_rsp_o = '0;
 
     // Is there something running on Spatz? If so, prevent Snitch from reading the fcsr register
-    issue_rsp_o.isfloat = |running_insn_q;
+    // Keep FCSR reads ordered behind all outstanding fused MACs.
+    issue_rsp_o.isfloat = (|running_insn_q) || gm_busy_i;
 
     // We have a new valid instruction
-    if (decoder_rsp_valid && !decoder_rsp.instr_illegal) begin
+    if (gm_accept) begin
+      // Reject unsupported modes before any read/write or counter change.
+      issue_rsp_o.accept    = gm_legal;
+      issue_rsp_o.exception = !gm_legal;
+      issue_rsp_o.loadstore = gm_start_o;
+    end else if (decoder_rsp_valid && !decoder_rsp.instr_illegal) begin
       // Accept the new instruction
       issue_rsp_o.accept = 1'b1;
 
@@ -1117,7 +1145,11 @@ module spatz_controller
   end // retire
 
   // Signal to core that Spatz is ready for a new instruction
-  assign issue_ready_o = req_buffer_ready;
+  // The fall-through buffer is ready only when empty. Wait for prior
+  // producers to retire before sampling the VRF. Keep native issue closed
+  // through the last store ACK to avoid port and RAW/WAR/WAW conflicts.
+  assign issue_ready_o = req_buffer_ready && !gm_busy_i &&
+                         (!gm_token || !(|running_insn_q));
 
   // Send request off to execution units
   always_comb begin : spatz_req_out

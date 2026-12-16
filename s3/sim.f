@@ -700,6 +700,7 @@ hw/ip/spatz_vpu/hw/src/spatz_doublebw_vlsu.sv
 hw/ip/spatz_vpu/hw/src/spatz_vrf.sv
 hw/ip/spatz_vpu/hw/src/spatz_vsldu.sv
 hw/ip/spatz_vpu/hw/src/spatz_controller.sv
+hw/ip/spatz_vpu/hw/src/spatz_gmacs_v1.sv
 hw/ip/spatz_vpu/hw/src/spatz.sv
 
 +define+TARGET_RTL
