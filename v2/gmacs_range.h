@@ -20,8 +20,8 @@ GMACS_V2_INLINE uint32_t gmacs_v2_offset(const void *p) {
 }
 
 // The fixed R4 rd field selects precision, never writes an integer register.
-// rs1, rs2 and fs3 are compiler-allocated. Hardware clips each batch, waits
-// for every store ACK, then advances. No change to architectural vl/vtype.
+// rs1, rs2 and fs3 are compiler-allocated. V4 may overlap two batches,
+// but a dependent Gather waits for its older store ACK. No vl/vtype change.
 #define GMACS_V2_ISSUE(width) do { \
     uint32_t in = gmacs_v2_offset(li) | (gmacs_v2_offset(lx) << 16); \
     uint32_t out = n | (gmacs_v2_offset(x) << 16); \

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// V1 issues a single VRF batch. V3 uses the V2 Range encoding and
-// overlaps Li/Lx reads only. Gather, MAC and Scatter never cross batches.
+// V4: two execution batches share the existing ping-pong Range loader.
+// Gather and MAC of the younger batch may overlap older Scatter traffic.
+// V1 still reads one VRF batch. No data path connects stores to Gather.
 // S3 contract: VLEN=512, ELEN=64, LMUL=1, 32-bit unsigned element indices.
 // For every active k: X[Li[k]] = fma(-alpha, Lx[k], X[Li[k]]).
-// The caller supplies distinct in-range indices within a batch. Separate batches
-// are ordered by the final store acknowledgments, even for the same address.
+// Indices must be distinct within one batch. A repeated X address in
+// another batch is read from TCDM only after its older store response.
 module spatz_gmacs_v1
   import spatz_pkg::*;
   #(parameter type req_t = logic, parameter type rsp_t = logic) (
@@ -33,7 +34,7 @@ module spatz_gmacs_v1
     input  logic [3:0] rsp_valid_i,
 
     // B and C feed existing FPnew FMADD units. The result FIFOs below are
-    // dimensioned for a whole command, so FPnew output never needs to stall.
+    // sized for both resident batches so FPnew never needs to stall.
     output logic [3:0][63:0] coeff_o, x_o,
     output logic [3:0] mac_valid_o,
     input  logic [3:0] mac_ready_i, result_valid_i,
@@ -58,14 +59,17 @@ module spatz_gmacs_v1
   wire [15:0] rest = left_q - {11'b0,vl_q};
   wire prefetch = executing && range_q && rest != 0;
   logic filled;
-  // Do not retire a batch until its stores are visible. If the next
-  // bank is late, hold the drained lanes until the last input response.
-  // V3.1: only a non-final Range batch may switch banks on the ACK
-  // edge itself. Keep instruction retirement off the response path so
-  // V1, single-batch Range and the last batch retain their original timing.
-  logic [3:0] drained_on_edge;
-  wire advance = prefetch && filled && (&drained_on_edge);
+  // Swap the input bank once every current Gather has captured its
+  // address and coefficient. Only the *previous* execution batch must
+  // have retired. Its last ACK can release the window on this very edge.
+  // Pending results of the current batch remain live across the swap.
+  logic [3:0] issued, older_clear;
+  logic [3:0][7:0] older_q;
+  logic [3:0][7:0][31:0] addr_q;
+  wire advance = prefetch && filled && (&issued) && (&older_clear);
   assign done_o = executing && !prefetch && (&drained);
+
+  typedef enum logic [1:0] {Gather, Source, Store} owner_e;
 
   function automatic logic [4:0] clip_vl(input logic [15:0] n, input logic wide);
     return n > (wide ? 16'd8 : 16'd16) ? (wide ? 5'd8 : 5'd16) : n[4:0];
@@ -131,14 +135,16 @@ module spatz_gmacs_v1
   );
 
   for (genvar p = 0; p < 4; p++) begin : gen_lane
-    // Element k = 4*row + p. The maximum VL is 16, hence four entries
-    // per lane. All cursors count completed handshakes and can reach four.
-    logic [2:0] rd_q, rx_q, mac_q, prod_q, wr_q, ack_q;
-    logic [3:0][31:0] addr_q;
-    logic [3:0][63:0] b_q, skid_q, scatter_q;
-    wire [4:0] k = {rd_q, p[1:0]};
-    wire idx_word = rd_q[1];
-    wire val_word = wide_q ? rd_q[0] : rd_q[1];
+    // issued_q is relative to this Li/Lx bank. All other cursors run
+    // monotonically modulo 16 across swaps, with at most eight live
+    // entries per lane. The extra bit distinguishes full from empty.
+    logic [2:0] issued_q;
+    logic [3:0] rd_q, rx_q, mac_q, prod_q, wr_q, ack_q;
+    logic [7:0][63:0] b_q, skid_q, scatter_q;
+    logic [7:0] live_q;
+    wire [4:0] k = {issued_q, p[1:0]};
+    wire idx_word = issued_q[1];
+    wire val_word = wide_q ? issued_q[0] : issued_q[1];
     wire have_inputs = range_q || ((words_q[0] > {1'b0,idx_word}) &&
                        (words_q[1] > {1'b0,val_word}));
     wire [31:0] index = src_data_q[0][idx_word][32*k[2:0] +: 32];
@@ -150,18 +156,39 @@ module spatz_gmacs_v1
     wire [31:0] offset = wide_q ? (index << 3) : (index << 2);
     wire [31:0] gather_addr = base_q + offset;
     wire reads_done = k >= vl_q;
-    wire gathering = executing && !reads_done && have_inputs;
-    // Fixed order per port: current X reads, next Li/Lx reads, current
-    // X writes. A blocked request therefore cannot change owner. Different
-    // ports progress independently, with no global barrier between groups.
-    wire use_load = loading || (prefetch && reads_done && load_valid[p]);
-    wire scattering = executing && reads_done && !use_load && (wr_q < prod_q);
-    assign load_ready[p] = use_load && req_ready_i[p];
-    wire [31:0] addr = scattering ? addr_q[wr_q[1:0]] : gather_addr;
-    wire [63:0] value = scatter_q[wr_q[1:0]];
+    assign issued[p] = reads_done;
 
-    // A blocked request stays selected with the same payload until accepted.
-    // Reads always precede writes on a port, so no response tag RAM is needed.
+    // All older addresses are known before the bank swap. Compare the
+    // physical TCDM word including the FP32 half select across all lanes.
+    // The mask includes even a Gather still waiting for its MAC result.
+    // A hit retries only after the ACK has cleared the owning slot.
+    logic raw_hazard;
+    always_comb begin
+      raw_hazard = 1'b0;
+      for (int lane = 0; lane < 4; lane++)
+        for (int slot = 0; slot < 8; slot++)
+          if (older_q[lane][slot] &&
+              addr_q[lane][slot][16:2] == gather_addr[16:2])
+            raw_hazard = 1'b1;
+    end
+
+    // Bounded priority: send this bank's Gather reads, then the next
+    // Li/Lx reads, then drain results in MAC order. A RAW stall must
+    // leave the port available to older stores to guarantee progress.
+    // Only a stalled store can be overtaken (by a swap or a RAW release).
+    // Lock that selection until grant. Reads hold their cursors on stalls.
+    logic hold_store_q;
+    wire gathering = executing && !reads_done && have_inputs &&
+                     !raw_hazard && !hold_store_q;
+    wire use_load = loading || (prefetch && reads_done && load_valid[p] &&
+                                !hold_store_q);
+    wire scattering = executing && !gathering && !use_load &&
+                      (reads_done || older_q[p][wr_q[2:0]] || hold_store_q) &&
+                      (wr_q != prod_q);
+    assign load_ready[p] = use_load && req_ready_i[p];
+    wire [31:0] addr = scattering ? addr_q[p][wr_q[2:0]] : gather_addr;
+    wire [63:0] value = scatter_q[wr_q[2:0]];
+
     always_comb begin
       req_o[p]       = '0;
       req_o[p].addr  = addr;
@@ -174,74 +201,92 @@ module spatz_gmacs_v1
     assign req_valid_o[p] = use_load ? load_valid[p] : (gathering || scattering);
     wire send_rd = gathering && req_ready_i[p];
     wire send_wr = scattering && req_ready_i[p];
-    wire got_rd  = executing && rsp_valid_i[p] && (rx_q < rd_q);
-    // TCDM responds in request order on each port. A pending Li/Lx
-    // read can coexist with outstanding X reads or writes. Route exactly
-    // one response to the oldest group, including on simultaneous grants.
-    assign load_rsp[p] = rsp_valid_i[p] && !got_rd && load_pending[p];
-    wire got_wr = executing && rsp_valid_i[p] && !got_rd &&
-                  !load_pending[p] && (ack_q < wr_q);
+    // Per-port TCDM returns in grant order. Store ACKs can now be
+    // interleaved with reads from a different batch. Record the owner
+    // on acceptance, never infer it from the current issue phase.
+    // At most eight X transactions plus six loader beats are outstanding.
+    owner_e tags [16];
+    logic [3:0] push_q, pop_q;
+    wire push = req_valid_o[p] && req_ready_i[p];
+    wire pop = active_q && rsp_valid_i[p] && (push_q != pop_q);
+    wire got_rd = pop && tags[pop_q] == Gather;
+    wire got_wr = pop && tags[pop_q] == Store;
+    assign load_rsp[p] = pop && tags[pop_q] == Source;
+    always_ff @(posedge clk_i) begin
+      if (push) tags[push_q] <= use_load ? Source : (scattering ? Store : Gather);
+    end
 
     // Bypass 1: a fresh Gather response may enter FPnew in the same cycle.
     // An older buffered element wins. TCDM cannot be backpressured, so retain
     // every return in its own slot even if consumed via the fall-through path.
     wire [63:0] raw = rsp_i[p].data;
-    wire [31:0] half_word = addr_q[rx_q[1:0]][2] ? raw[63:32] : raw[31:0];
+    wire [31:0] half_word = addr_q[p][rx_q[2:0]][2] ? raw[63:32] : raw[31:0];
     wire [63:0] boxed = wide_q ? raw : {32'hffff_ffff, half_word};
-    assign mac_valid_o[p] = executing && ((mac_q < rx_q) || got_rd);
-    assign x_o[p] = (mac_q < rx_q) ? skid_q[mac_q[1:0]] : boxed;
-    assign coeff_o[p] = b_q[mac_q[1:0]];
+    assign mac_valid_o[p] = executing && ((mac_q != rx_q) || got_rd);
+    assign x_o[p] = (mac_q != rx_q) ? skid_q[mac_q[2:0]] : boxed;
+    assign coeff_o[p] = b_q[mac_q[2:0]];
     wire fire = mac_valid_o[p] && mac_ready_i[p];
 
     // Bypass 2: direct FPnew -> Scatter FIFO. Addresses and coefficients
     // follow the accepted request order, never a predicted return cycle.
     always_ff @(posedge clk_i) begin
       if (send_rd) begin
-        addr_q[rd_q[1:0]] <= gather_addr;
-        b_q[rd_q[1:0]]    <= coeff;
+        addr_q[p][rd_q[2:0]] <= gather_addr;
+        b_q[rd_q[2:0]]    <= coeff;
       end
-      if (got_rd) skid_q[rx_q[1:0]] <= boxed;
-      if (executing && result_valid_i[p]) scatter_q[prod_q[1:0]] <= result_i[p];
+      if (got_rd) skid_q[rx_q[2:0]] <= boxed;
+      if (executing && result_valid_i[p]) scatter_q[prod_q[2:0]] <= result_i[p];
     end
+
+    // live_q is allocated at Gather grant and held through Scatter ACK.
+    // At a swap no new Gather can be granted. Snapshot only the surviving
+    // entries, excluding a possible last response on the same edge.
+    wire [7:0] freed = got_wr ? (8'b1 << ack_q[2:0]) : '0;
+    wire [7:0] alloc = send_rd ? (8'b1 << rd_q[2:0]) : '0;
+    wire [7:0] survivors = live_q & ~freed;
+    assign older_clear[p] = !(|(older_q[p] & ~freed));
+    assign drained[p] = reads_done && !(|live_q);
 
     always_ff @(posedge clk_i or negedge rst_ni) begin
       if (!rst_ni) begin
-        rd_q <= '0; rx_q <= '0; mac_q <= '0;
+        issued_q <= '0; rd_q <= '0; rx_q <= '0; mac_q <= '0;
         prod_q <= '0; wr_q <= '0; ack_q <= '0;
-      end else if (start_i || advance) begin
-        rd_q <= '0; rx_q <= '0; mac_q <= '0;
+        live_q <= '0; older_q[p] <= '0; hold_store_q <= 1'b0;
+        push_q <= '0; pop_q <= '0;
+      end else if (start_i) begin
+        issued_q <= '0; rd_q <= '0; rx_q <= '0; mac_q <= '0;
         prod_q <= '0; wr_q <= '0; ack_q <= '0;
-      end else if (executing) begin
+        live_q <= '0; older_q[p] <= '0; hold_store_q <= 1'b0;
+        push_q <= '0; pop_q <= '0;
+      end else if (active_q) begin
+        if (push) push_q <= push_q + 1'b1;
+        if (pop) pop_q <= pop_q + 1'b1;
+        hold_store_q <= scattering && !req_ready_i[p];
+        live_q <= survivors | alloc;
+        older_q[p] <= advance ? survivors : (older_q[p] & ~freed);
+        if (advance) issued_q <= '0;
+        else if (send_rd) issued_q <= issued_q + 1'b1;
         if (send_rd) rd_q   <= rd_q + 1'b1;
         if (got_rd)  rx_q   <= rx_q + 1'b1;
         if (fire)    mac_q  <= mac_q + 1'b1;
-        if (result_valid_i[p]) prod_q <= prod_q + 1'b1;
+        if (result_valid_i[p] && executing) prod_q <= prod_q + 1'b1;
         if (send_wr) wr_q   <= wr_q + 1'b1;
         if (got_wr)  ack_q  <= ack_q + 1'b1;
       end
     end
-    // No early completion on the final grant. Wait for every store response.
-    assign drained[p] = reads_done && (ack_q == rd_q);
-
-    // got_wr qualifies a real, in-order Scatter response, never a grant
-    // or an input/Gather response. Precompute the one-ACK-left condition
-    // independently of the return path. On advance the counters reset at
-    // this edge, so the next Gather can only issue in the following cycle.
-    wire last_ack = got_wr && (ack_q + 3'd1 == rd_q);
-    assign drained_on_edge[p] = drained[p] || (reads_done && last_ack);
 
 `ifndef SYNTHESIS
-    always @(posedge clk_i) if (rst_ni && executing) begin
-      assert (ack_q <= wr_q && wr_q <= prod_q && prod_q <= mac_q &&
-              mac_q <= rx_q && rx_q <= rd_q && rd_q <= 4);
-      // The final ACK may be arriving now. No earlier store, pending
-      // request or unconsumed MAC result may survive the bank switch.
-      assert (!advance || (reads_done && wr_q == rd_q &&
-              ack_q + {2'b0, got_wr} == wr_q && !req_valid_o[p]));
-      assert (!(advance && done_o));
-      assert (!rsp_valid_i[p] || got_rd || load_rsp[p] || got_wr);
-      assert (!advance || filled);
-      assert (!result_valid_i[p] || prod_q < mac_q);
+    always @(posedge clk_i) if (rst_ni && active_q) begin
+      assert (!rsp_valid_i[p] || pop);
+      assert (!push || (push_q + 4'd1 != pop_q));
+      assert (!got_rd || rd_q != rx_q);
+      assert (!got_wr || (wr_q != ack_q && live_q[ack_q[2:0]]));
+      assert (!load_rsp[p] || load_pending[p]);
+      assert (!result_valid_i[p] || (executing && prod_q != mac_q));
+      assert (!send_rd || (!raw_hazard && !live_q[rd_q[2:0]]));
+      assert ((older_q[p] & ~live_q) == '0);
+      assert (!advance || (reads_done && filled && older_clear[p] && !send_rd));
+      assert (!done_o || (push_q == pop_q && rd_q == ack_q));
     end
 `endif
   end

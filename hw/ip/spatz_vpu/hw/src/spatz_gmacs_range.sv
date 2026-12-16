@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// V3 ping-pong Li/Lx storage. V1 uses bank zero. Range fills bank
+// V4 ping-pong Li/Lx storage. V1 uses bank zero. Range fills bank
 // zero first, then fetches at most one future batch into the other bank.
-// Only advance_i (all current store ACKs and all future inputs) swaps them.
+// advance_i releases a consumed input bank after the Gather operands are
+// captured. Execution state and older unacknowledged writes stay in V4.
 module spatz_gmacs_range
   #(parameter type req_t = logic, parameter type rsp_t = logic) (
     input  logic clk_i, rst_ni,

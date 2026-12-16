@@ -58,7 +58,13 @@ def fixture(d, bits, shift):
     # addresses across successive batches of one instruction.
     rows = ([16*(i % 8) + i//8 for i in range(m)] if shift
             else rng.sample(range(128), m))
-    li = [rows[i % m] for i in range(37)]
+    # Rotate repeated rows across lanes on alternate batches. In the
+    # aligned case also mix independent rows with true dependencies.
+    li = [rows[(i + i//m) % m] for i in range(37)]
+    if not shift:
+        fresh = [r for r in range(128) if r not in rows]
+        for i in range(m, 37, 2):
+            li[i] = fresh[(i//2) % len(fresh)]
     lx = [val() for _ in li]
     x, alpha = [val() for _ in range(128)], val()
     i0, v0, x0 = 4 * (shift & 1), 256 + (4 if bits == 32 and shift & 2 else 0), 640
@@ -101,33 +107,47 @@ def fixture(d, bits, shift):
 
 
 def audit(d, requests, batches):
-    # Inputs occupy [0, 592), X starts at 640. Separate the two ordered
-    # streams so Li/Lx for batch b+1 may overlap X for b. Check the exact
-    # port, address and byte enables, not just the total request count.
-    streams = [[r for r in requests if (int(r[2], 16) >= 640) == kind]
-               for kind in (0, 1)]
-    cursor = [0, 0]
+    # Each stream remains ordered by batch. Gather and Scatter must
+    # be separated because the younger reads can precede older writes.
+    streams = [[], [], []]
+    for row in requests:
+        kind = 0 if int(row[2], 16) < 640 else 1 + int(row[3])
+        streams[kind].append(row)
+    # Writes of different batches may interleave across physical ports,
+    # so partition Gather and Scatter further by their owning lane.
+    lanes = [[list(r for r in stream if int(r[1]) == p)
+              for p in range(4)] for stream in streams]
+    pos = [[0]*4 for _ in streams]
     first, last, overlap = -1, -1, 0
+    older_stores = {}
     for index, (inputs, updates, new_cmd) in enumerate(batches):
-        intervals = []
-        for kind, expected in enumerate((inputs, updates)):
-            pos = cursor[kind]
-            cursor[kind] += sum(expected.values())
-            rows = streams[kind][pos:cursor[kind]]
-            actual = Counter((int(p), int(a, 16), int(we), int(be, 16))
-                             for _, p, a, we, be, _ in rows)
-            require(actual == expected, (d, index, actual-expected, expected-actual))
-            intervals.append((int(rows[0][0]), int(rows[-1][0])))
-        (lo, hi), (begin, end) = intervals
-        require(begin > max(last, hi), (d, index, 'early X', intervals))
+        parts = [[], [], []]
+        for kind in range(3):
+            ref = inputs if not kind else Counter(
+                {k: v for k, v in updates.items() if k[2] == kind-1})
+            for p in range(4):
+                length = sum(v for k,v in ref.items() if k[0] == p)
+                start = pos[kind][p]
+                parts[kind].extend(lanes[kind][p][start:start+length])
+                pos[kind][p] += length
+            actual = Counter((int(p), int(a,16), int(we), int(be,16))
+                             for _,p,a,we,be,_ in parts[kind])
+            require(actual == ref, (d, index, kind, actual-ref, ref-actual))
+        lo, hi = min(int(r[0]) for r in parts[0]), max(int(r[0]) for r in parts[0])
+        begin = min(int(r[0]) for r in parts[1])
+        require(begin > hi, (d,index,'early Gather'))
         if new_cmd:
-            require(lo > last, (d, index, 'cross-command prefetch'))
+            require(lo > last, (d,index,'cross-command prefetch'))
+            older_stores.clear()
         else:
-            require(lo > first, (d, index, 'more than one batch ahead'))
+            require(lo > first, (d,index,'prefetch too far ahead'))
             overlap += lo < last
-        first, last = begin, end
-    require(cursor == list(map(len, streams)), (d, cursor))
-    require(not batches or overlap > 0, (d, 'no prefetch observed'))
+        for r in parts[1]:
+            require(int(r[0]) > older_stores.get(r[2],-1), (d,index,'RAW',r))
+        older_stores.update({r[2]:int(r[0]) for r in parts[2]})
+        first, last = begin, max(older_stores.values())
+    require(pos == [[len(l) for l in stream] for stream in lanes], (d,pos))
+    require(not batches or overlap > 0, (d,'no prefetch observed'))
     return overlap
 
 

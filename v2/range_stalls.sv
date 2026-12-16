@@ -33,31 +33,22 @@ module range_stalls;
   logic [3:0] overlap, blocked;
   request_t [3:0] held;
   wire [7:0] acked = 8'(writes[0]) + 8'(writes[1]) + 8'(writes[2]) + 8'(writes[3]);
-  // Independent timing oracle for the three full 16-element boundaries.
-  // Count actual memory responses, not DUT counters or write grants.
-  logic [3:0] store_rsp;
-  wire [7:0] ack_after = acked + 8'(store_rsp[0]) + 8'(store_rsp[1]) +
-                                8'(store_rsp[2]) + 8'(store_rsp[3]);
-  wire boundary = ack_after != acked &&
-                  (ack_after == 16 || ack_after == 32 || ack_after == 48);
-  bit check_gather;
+  // A cross-lane RAW hazard on each boundary: lane 0 or 1 wants
+  // the element most recently updated by the slow lane 3. Other reads
+  // and MACs must make progress without consuming unacknowledged data.
+  function automatic int unsigned row(input int unsigned elem);
+    case (elem)
+      16: return 15;
+      33: return 31;
+      48: return 47;
+      default: return elem;
+    endcase
+  endfunction
+  logic [3:0] early_read, early_mac, saw_raw, waited;
   int switches = 0;
-  always @(posedge clk) begin
-    if (rst_n) begin
-      // A full batch issues input reads before writes on every port.
-      // All its prefetched inputs have therefore returned by the last ACK.
-      assert (dut.advance == boundary);
-      if (boundary) begin
-        assert (dut.filled && !done);
-        switches <= switches + 1;
-      end
-      // Check the proposal even when the next memory grant is delayed.
-      if (check_gather) begin
-        assert (valid[0] && !req[0].write);
-        assert (req[0].addr == 32'h0010_0400 + 4 * 32'(acked));
-      end
-    end
-    check_gather <= rst_n && boundary;
+  always @(posedge clk) if (rst_n && dut.advance) begin
+    assert (dut.filled && !done);
+    switches <= switches + 1;
   end
   always #1 clk = !clk;
   initial begin
@@ -69,11 +60,12 @@ module range_stalls;
     start = 0;
     wait (done);
     assert (acked == 51 && |overlap && switches == 3);
+    assert (|early_read && |early_mac && |saw_raw && |waited);
     if (queued) assert (|mixed);
     @(negedge clk);
     @(negedge clk);
     assert (!busy);
-    $display("PASS: 51 elements, Li/Lx prefetch, delayed stores, Gather one cycle after ACK, queued=%b", queued);
+    $display("PASS: 51 elements, Li/Lx prefetch, delayed stores, overlapping Gather/MAC and cross-lane RAW wait, queued=%b", queued);
     $finish;
   end
 
@@ -99,21 +91,26 @@ module range_stalls;
     wire [31:0] offset = req[p].addr - 32'h0010_0000;
     request_t fifo [16];
     int due [16];
-    int unsigned sent, recv, next_mac, next_write;
+    int unsigned sent, recv, next_read, next_mac, next_write;
     wire [31:0] index = {25'b0, saved[p].addr[8:3], 1'b0};
     wire [31:0] low = index + (saved[p].addr < 32'h0010_0200 ? 32'b0 :
                               saved[p].addr < 32'h0010_0400 ? 32'h3f80_0000 : 32'h4000_0000);
     assign saved[p] = fifo[recv % 16];
     assign ready[p] = sent - recv < (queued ? 16 : 1) && (tick + p) % 4 != 0;
-    assign store_rsp[p] = response[p] && saved[p].write;
     assign response[p] = sent != recv && tick >= due[recv % 16];
-    assign rsp[p].data = {low + 32'd1, low};
+    assign rsp[p].data = saved[p].addr < 32'h0010_0200 ?
+                         {row(index+1),row(index)} : {low + 32'd1, low};
     assign accept[p] = (tick + p) % 5 == 1;
     always_ff @(posedge clk) begin
       if (!rst_n) begin
         sent <= 0;
         recv <= 0;
         mixed[p] <= 0;
+        next_read <= p;
+        early_read[p] <= 0;
+        early_mac[p] <= 0;
+        saw_raw[p] <= 0;
+        waited[p] <= 0;
         next_mac <= p;
         next_write <= p;
         writes[p] <= '0;
@@ -131,32 +128,42 @@ module range_stalls;
           if (sent != recv && offset < 1024 && !saved[p].write &&
               saved[p].addr >= 32'h0010_0400) mixed[p] <= 1;
           if (req[p].write) begin
-            assert (offset == 1024 + 4 * next_write);
-            assert (req[p].data[31:0] == 32'h4000_0000 + next_write);
+            assert (offset == 1024 + 4 * row(next_write));
+            assert (req[p].data[31:0] == 32'h4000_0000 + row(next_write));
             next_write <= next_write + 4;
           end
         end
         if (response[p]) recv <= recv + 1;
         if (response[p] && saved[p].write) writes[p] <= writes[p] + 1'b1;
-        // Deliberately hold back the last store. Input reads *must*
-        // overlap, but even proposing a next-batch X read is illegal.
+        // A grant stall must not let a new source preempt the request.
+        // This also covers a blocked Scatter on an input-bank swap.
         if (blocked[p]) assert (valid[p] && req[p] == held[p]);
         blocked[p] <= valid[p] && !ready[p];
         held[p] <= req[p];
         if (valid[p] && ready[p] && offset < 1024 && offset[8:0] >= 64 &&
             acked < 16) overlap[p] <= 1;
-        // Only input addresses can be one batch ahead. Check each
-        // batch boundary including bank reuse and the final short batch.
-        if (valid[p] && offset >= 1024) begin
-          assert (offset < 1024 + 4 * 51);
-          assert ((offset - 1024) / 64 == 32'(acked) / 16);
+        if (dut.gen_lane[p].raw_hazard && !dut.gen_lane[p].reads_done &&
+            busy && !dut.loading) waited[p] <= 1;
+        if (valid[p] && !req[p].write && offset >= 1024) begin
+          // Test *proposed* addresses before grant. Count actual ACKs,
+          // independent of the DUT scoreboard or its response tags.
+          assert (next_read < 51 && offset == 1024 + 4 * row(next_read));
+          if (row(next_read) != next_read) begin
+            assert (32'(writes[3]) >= 4 * (next_read / 16));
+            saw_raw[p] <= 1;
+          end
+          if (ready[p]) begin
+            if (next_read >= 16 && next_read < 32 && writes[3] < 4)
+              early_read[p] <= 1;
+            next_read <= next_read + 4;
+          end
         end
-        if (valid[p] && offset < 1024)
-          assert (32'(offset[8:0]) / 64 <= 32'(acked) / 16 + 1);
         // One-cycle mock MAC with input backpressure, checking alignment.
         result[p] <= mac[p] && accept[p];
         if (mac[p] && accept[p]) begin
-          assert (x[p][31:0] == 32'h4000_0000 + next_mac);
+          if (next_mac >= 16 && next_mac < 32 && writes[3] < 4)
+            early_mac[p] <= 1;
+          assert (x[p][31:0] == 32'h4000_0000 + row(next_mac));
           assert (coeff[p][31:0] == 32'h3f80_0000 + next_mac);
           next_mac <= next_mac + 4;
           payload[p] <= x[p];
