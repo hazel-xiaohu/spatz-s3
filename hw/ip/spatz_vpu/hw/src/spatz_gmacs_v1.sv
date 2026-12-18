@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // V4: two execution batches share the existing ping-pong Range loader.
 // Gather and MAC of the younger batch may overlap older Scatter traffic.
-// V1 still reads one VRF batch. No data path connects stores to Gather.
-// S3 contract: VLEN=512, ELEN=64, LMUL=1, 32-bit unsigned element indices.
+// V1 consumes serial VRF slices. No data path connects stores to Gather.
+// S3 contract: VLEN=512, ELEN=64, LMUL=1/2/4/8, 32-bit unsigned element indices.
 // For every active k: X[Li[k]] = fma(-alpha, Lx[k], X[Li[k]]).
 // Indices must be distinct within one batch. A repeated X address in
 // another batch is read from TCDM only after its older store response.
@@ -12,7 +12,8 @@ module spatz_gmacs_v1
     input  logic clk_i, rst_ni,
     input  logic start_i, fp64_i, range_i,
     input  logic [31:0] dest_count_i,
-    input  logic [4:0] vl_i, index_reg_i, coeff_reg_i,
+    input  logic [7:0] vl_i,
+    input  logic [4:0] index_reg_i, coeff_reg_i,
     input  logic [31:0] base_i,
     input  logic [63:0] alpha_i,
     output logic busy_o, done_o, fp64_o,
@@ -45,7 +46,7 @@ module spatz_gmacs_v1
   logic [4:0] vl_q;
   logic [31:0] base_q;
   logic [63:0] alpha_q;
-  logic [1:0][4:0] src_q;
+  vrf_addr_t [1:0] src_q; // 256-bit word addresses, not register IDs
   logic [1:0][1:0] words_q;
   logic [1:0][1:0][255:0] src_data_q;
   logic [3:0] drained;
@@ -67,13 +68,23 @@ module spatz_gmacs_v1
   logic [3:0][7:0] older_q;
   logic [3:0][7:0][31:0] addr_q;
   wire advance = prefetch && filled && (&issued) && (&older_clear);
-  assign done_o = executing && !prefetch && (&drained);
+  // V1 and Range share the execution lanes but never a bank switch.
+  // Only a drained V1 slice may reuse those lanes. Keep busy asserted and
+  // report exactly one completion, even for an eight-register instruction.
+  wire next_vrf = executing && !range_q && (&drained) && (rest != 0);
+  assign done_o = !next_vrf && executing && !prefetch && (&drained);
 
   typedef enum logic [1:0] {Gather, Source, Store} owner_e;
 
   function automatic logic [4:0] clip_vl(input logic [15:0] n, input logic wide);
     return n > (wide ? 16'd8 : 16'd16) ? (wide ? 5'd8 : 5'd16) : n[4:0];
   endfunction
+`ifndef SYNTHESIS
+  always @(posedge clk_i) if (rst_ni && next_vrf) begin
+    assert (!advance && !done_o && !(|re_o) && !(|req_valid_o));
+    assert (left_q > {11'b0,vl_q} && vl_q == (wide_q ? 5'd8 : 5'd16));
+  end
+`endif
   assign fp64_o  = wide_q;
   assign alpha_o = alpha_q;
 
@@ -83,9 +94,12 @@ module spatz_gmacs_v1
   for (genvar s = 0; s < 2; s++) begin : gen_sources
     wire second_word = vl_q > ((s == 1 && wide_q) ? 5'd4 : 5'd8);
     assign re_o[s] = active_q && !range_q && (words_q[s] < (second_word ? 2'd2 : 2'd1));
-    assign raddr_o[s] = {src_q[s], words_q[s][0]};
+    assign raddr_o[s] = src_q[s] + vrf_addr_t'(words_q[s][0]);
   end
 
+  // Range length still comes from rs2. V1 uses architectural VL, and
+  // the same clip function limits each slice to 16 floats or 8 doubles.
+  wire [15:0] command_vl = range_i ? dest_count_i[15:0] : {8'b0,vl_i};
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       active_q <= 1'b0;
@@ -101,15 +115,23 @@ module spatz_gmacs_v1
       active_q <= 1'b1;
       wide_q   <= fp64_i;
       range_q  <= range_i;
-      left_q   <= dest_count_i[15:0];
-      vl_q     <= range_i ? clip_vl(dest_count_i[15:0], fp64_i) : vl_i;
+      left_q   <= command_vl;
+      vl_q     <= clip_vl(command_vl, fp64_i);
       base_q   <= range_i ? {15'd8, dest_count_i[30:16], 2'b0} : base_i;
       alpha_q  <= alpha_i;
-      src_q    <= {coeff_reg_i, index_reg_i};
+      src_q[0] <= {index_reg_i,1'b0};
+      src_q[1] <= {coeff_reg_i,1'b0};
       words_q  <= '0;
     end else begin
       if (done_o) active_q <= 1'b0;
-      if (advance) begin
+      if (next_vrf) begin
+        // Consume the next VRF words into bank zero only. FP64 uses
+        // one u32-index word per slice, alternating register halves.
+        src_q[0] <= src_q[0] + (wide_q ? 6'd1 : 6'd2);
+        src_q[1] <= src_q[1] + 6'd2;
+        words_q  <= '0;
+      end
+      if (advance || next_vrf) begin
         left_q <= rest;
         vl_q <= clip_vl(rest, wide_q);
       end
@@ -253,7 +275,7 @@ module spatz_gmacs_v1
         prod_q <= '0; wr_q <= '0; ack_q <= '0;
         live_q <= '0; older_q[p] <= '0; hold_store_q <= 1'b0;
         push_q <= '0; pop_q <= '0;
-      end else if (start_i) begin
+      end else if (start_i || next_vrf) begin
         issued_q <= '0; rd_q <= '0; rx_q <= '0; mac_q <= '0;
         prod_q <= '0; wr_q <= '0; ack_q <= '0;
         live_q <= '0; older_q[p] <= '0; hold_store_q <= 1'b0;

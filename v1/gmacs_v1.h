@@ -48,9 +48,9 @@
 // Guard zero explicitly: x0 in the AVL field has special vsetvli semantics.
 // 'memory' covers indirect reads and writes. vl/vtype clobbers force the
 // compiler to re-establish state before any following native RVV operation.
-#define SPATZ_GM_BATCH(sew) do { \
+#define SPATZ_GM_BATCH(sew, group) do { \
     if (vl != 0) { \
-        __asm__ volatile ("vsetvli zero, %[vl], " sew ", m1, ta, ma\n\t" \
+        __asm__ volatile ("vsetvli zero, %[vl], " sew ", " group ", ta, ma\n\t" \
                           SPATZ_GM_R4 \
                           : \
                           : [x] "r"(x), [li] "vr"(li), [lx] "vr"(lx), \
@@ -59,37 +59,24 @@
     } \
 } while (0)
 
-static __inline__ __attribute__((__always_inline__)) void
-__riscv_gmacs_vf_f32m1(float *x, vuint32m1_t li, vfloat32m1_t lx,
-                       float alpha, size_t vl) {
-    SPATZ_GM_BATCH("e32");
-}
-
-// With SEW=64 and LMUL=1 the u32 index has EMUL=1/2 (eight elements on S3).
-static __inline__ __attribute__((__always_inline__)) void
-__riscv_gmacs_vf_f64m1(double *x, vuint32mf2_t li, vfloat64m1_t lx,
-                       double alpha, size_t vl) {
-    SPATZ_GM_BATCH("e64");
-}
-
 // Pointer form for consecutive Li/Lx streams, as used by KLU. The loop
 // owns the loads, so one vsetvli is sufficient for both loads and the MAC.
 // Keep all four instructions together: otherwise the compiler may select
 // an equivalent VL ratio with the wrong SEW, or move an unrelated RVV op
 // between the load and the custom opcode. No prior vtype is assumed.
 //
-// n is the remaining element count. While n > 0, V1's supported e32/e64,m1
+// n is the remaining element count. While n > 0, V1's supported e32/e64,m1..m8
 // configurations always produce 0 < vl <= n. Advance by the actual hardware
 // VL, including the final partial batch. No per-batch zero guard is needed.
 // The early-clobber VL result must not overlap ANY live input address.
 // Both vector temporaries are allocated by the compiler, never hard-wired.
-// For e64 the 32-bit index load uses EMUL=1/2 with the same vl and vtype.
-#define SPATZ_GM_STREAM(sew, load, idx_t, val_t) do { \
+// For e64 the 32-bit index load uses EMUL=LMUL/2 with the same vl and vtype.
+#define SPATZ_GM_STREAM(sew, group, load, idx_t, val_t) do { \
     while (__builtin_expect(n != 0, 1)) { \
         size_t vl; \
         idx_t index; \
         val_t coeff; \
-        __asm__ volatile ("vsetvli %[vl], %[n], " sew ", m1, ta, ma\n\t" \
+        __asm__ volatile ("vsetvli %[vl], %[n], " sew ", " group ", ta, ma\n\t" \
                           "vle32.v %[li], (%[indices])\n\t" \
                           load " %[lx], (%[values])\n\t" \
                           SPATZ_GM_R4 \
@@ -103,20 +90,31 @@ __riscv_gmacs_vf_f64m1(double *x, vuint32mf2_t li, vfloat64m1_t lx,
     } \
 } while (0)
 
-// Same address, uniqueness and arithmetic contract as the vector forms.
-// Pass the full count, not a precomputed VL. A zero count accesses nothing.
-static __inline__ __attribute__((__always_inline__)) void
-__riscv_gmacs_update_f32m1(float *x, const uint32_t *li, const float *lx,
-                           float alpha, size_t n) {
-    SPATZ_GM_STREAM("e32", "vle32.v", vuint32m1_t, vfloat32m1_t);
+// Vector and strip-mined forms share the R4 encoding. The typed
+// operands (including the smaller u32 group for doubles) let GCC/Clang
+// allocate aligned register groups without binding any particular vN.
+// As for m1, callers guarantee distinct, valid X targets within each VL.
+#define SPATZ_GM_API(bits, group, scalar, idx_t, val_t)                       \
+static __inline__ __attribute__((__always_inline__)) void                     \
+__riscv_gmacs_vf_f##bits##group(scalar *x, idx_t li, val_t lx,                \
+                                scalar alpha, size_t vl) {                    \
+    SPATZ_GM_BATCH("e" #bits, #group);                                        \
+}                                                                             \
+static __inline__ __attribute__((__always_inline__)) void                     \
+__riscv_gmacs_update_f##bits##group(scalar *x, const uint32_t *li,             \
+                                    const scalar *lx, scalar alpha, size_t n) {\
+    SPATZ_GM_STREAM("e" #bits, #group, "vle" #bits ".v", idx_t, val_t);       \
 }
 
-static __inline__ __attribute__((__always_inline__)) void
-__riscv_gmacs_update_f64m1(double *x, const uint32_t *li, const double *lx,
-                           double alpha, size_t n) {
-    SPATZ_GM_STREAM("e64", "vle64.v", vuint32mf2_t, vfloat64m1_t);
-}
-
+SPATZ_GM_API(32, m1, float,  vuint32m1_t,  vfloat32m1_t)
+SPATZ_GM_API(32, m2, float,  vuint32m2_t,  vfloat32m2_t)
+SPATZ_GM_API(32, m4, float,  vuint32m4_t,  vfloat32m4_t)
+SPATZ_GM_API(32, m8, float,  vuint32m8_t,  vfloat32m8_t)
+SPATZ_GM_API(64, m1, double, vuint32mf2_t, vfloat64m1_t)
+SPATZ_GM_API(64, m2, double, vuint32m1_t,  vfloat64m2_t)
+SPATZ_GM_API(64, m4, double, vuint32m2_t,  vfloat64m4_t)
+SPATZ_GM_API(64, m8, double, vuint32m4_t,  vfloat64m8_t)
+#undef SPATZ_GM_API
 #undef SPATZ_GM_STREAM
 #undef SPATZ_GM_BATCH
 #undef SPATZ_GM_R4

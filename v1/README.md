@@ -55,6 +55,8 @@ void gmacs_v1_f64(double *X, const uint32_t *Li, const double *Lx, uint32_t n, d
 
 ## 每批的硬件执行顺序
 
+一条指令处理一个寄存器组，内部按 512 位 Lx 串行分段。第一步只执行一次，第 2 至 6 步按段重复，k 为段内下标。参见 [LMUL 实现与复测](lmul/README.md)。
+
 1. Snitch 读取 xBase，浮点序列器以 fs2 读端口读取 fAlpha，等待相关标量浮点生产者。向量控制器在常规请求缓冲前识别 V1，等待已有向量指令退出。合法且非空的命令只登记一次访存和一次待完成写。
 2. 独立后端借用原 VLSU 的两个 VRF 读口，采集 Li 和 Lx。每个源分别按 256 位字握手，可以重用前一批的向量寄存器。VRF 不保存移位下标、Gather 返回值或乘加结果。
 3. 第 p 路处理 k = 4 × row + p。地址按 RV32 计算，FP32 以地址位 2 选择半字和 0x0f/0xf0 字节使能，FP64 使用 0xff。读请求真正获准时才记录地址与 Lx。
@@ -64,7 +66,7 @@ void gmacs_v1_f64(double *X, const uint32_t *Li, const double *Lx, uint32_t n, d
 
 ## 软件契约和边界
 
-- 配置为 S3，RV32、VLEN 512、ELEN 64、4 个 FPnew、4 个 64 位 TCDM 端口、256 位 VRF 字。要求 LMUL=1、vstart=0、vill=0、全激活。FP32 的 VL 为 0 到 16，FP64 为 0 到 8。合法配置下 VL=0 直接结束，不发起访存。
+- 配置为 S3，RV32、VLEN 512、ELEN 64、4 个 FPnew、4 个 64 位 TCDM 端口、256 位 VRF 字。要求 LMUL 为 1、2、4 或 8，vstart=0、vill=0、全激活。FP32 的 VL 为 0 到 16×LMUL，FP64 为 0 到 8×LMUL。组起始寄存器须按各自 EMUL 对齐。合法配置下 VL=0 直接结束，不发起访存。
 - 非空时基址须按 4 或 8 字节对齐。错误配置或基址未对齐时触发非法指令。软件保证有效地址全部落在 TCDM 内，避免地址回绕，避免与后续输入别名。硬件不逐项做范围保护。
 - **批内目标地址必须互异**。相同 bank 上的不同地址允许。重复目标应拆到不同批次，批间按写响应排序。操作不保证跨核原子性。
 - 同时只有一个批次在途。V1 未加入描述符流、多批流水、双缓冲和跨批 Scatter-to-Gather 转发。没有扩展工具链助记符。重新生成 Snitch 的 riscv_instr.sv 时须保留 GMACS_V1 定义，测试会检查掩码。

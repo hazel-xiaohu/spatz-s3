@@ -1,4 +1,6 @@
-# Spatz S3 + GmacS V4 Range
+# Spatz S3 + GmacS V4 Range + V1 LMUL 1/2/4/8
+
+[LMUL 使用说明与 KLU 测量方法](v1/lmul/README.md) · [更新窗口](v1/lmul/results/samples.csv) · [完整 KLU](v1/lmul/results/full.csv)
 
 V4 基于干净的 V3.1 提交 `42af454ee9`，在一条 Range 内允许两批更新同时执行。下一批可在旧批 Scatter 尚未完成时发起独立的 Gather 并送入 MAC。若命中旧批尚未确认的 X 地址，等待对应写确认后重新读内存，不做 Scatter-to-Gather 转发。沿用 [Range 指令及验证](v2/README.md) 和 [C 接口](v2/gmacs_range.h)，V2 程序可直接运行。
 

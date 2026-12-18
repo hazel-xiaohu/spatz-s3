@@ -86,11 +86,21 @@ fail:
     build('fp'+str(w)+('-banks' if alternate else ''),code,data)
 for w in [32,64]:
     for alternate in [False,True]:positive(w,alternate)
-for name,mode,base in [('ew16','e16,m1',0),('lmul','e32,m2',0),('unaligned','e64,m1',4)]:
+# Isolate the two alignment checks. In e64,m8 Li needs four registers,
+# whereas Lx needs eight. No test relies on uninitialized VRF data.
+for name,mode,base,idx,coeff in [
+    ('ew16','e16,m1',0,8,9),
+    ('odd-coeff','e32,m2',0,8,9),
+    ('fractional','e32,mf2',0,8,9),
+    ('unaligned','e64,m1',4,8,9),
+    ('idx32','e32,m8',0,12,16),
+    ('idx64','e64,m8',0,10,16),
+    ('coeff64','e64,m8',0,12,20),
+]:
     build('illegal-'+name,f"""
  vsetivli t0,1,{mode},ta,ma
  li a7,{0x100000+base}
- gmacs_v1 17,8,9,15
+ gmacs_v1 17,{idx},{coeff},15
  li a0,99
  ret
 """)
