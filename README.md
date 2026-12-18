@@ -1,4 +1,6 @@
-# Spatz S3 + GmacS V2 Range
+# Spatz S3 + GmacS V2 Range + V1 LMUL 1/2/4/8
+
+[LMUL 使用说明与 KLU 测量方法](v1/lmul/README.md) · [更新窗口](v1/lmul/results/samples.csv) · [完整 KLU](v1/lmul/results/full.csv)
 
 本分支从干净版 V1 提交 `78c22501ae` 派生，增加直接读取原始 Li/Lx 的单缓冲流式区间指令。参见 [V2 Range 接口和设计](v2/README.md) 和 [C 接口](v2/gmacs_range.h)。
 

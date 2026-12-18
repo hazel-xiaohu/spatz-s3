@@ -1,3 +1,5 @@
+当前支持 [m1、m2、m4、m8](lmul/README.md)，下文原有用例和历史测量使用 m1。
+
 # GmacS V1 C intrinsic
 
 本接口支持 GmacS V1 的 FP32 和 FP64 列更新，配套的汇编和 C 内核遵循相同的 RV32 ILP32D 调用约定。
@@ -49,7 +51,7 @@ void update(float *x, const uint32_t *li, const float *lx,
 | __riscv_gmacs_vf_f32m1 | float * | vuint32m1_t | vfloat32m1_t | float | size_t |
 | __riscv_gmacs_vf_f64m1 | double * | vuint32mf2_t | vfloat64m1_t | double | size_t |
 
-结果直接写回 X，函数返回 void。对每个活动元素执行 X[Li[k]] = fma(−alpha, Lx[k], X[Li[k]])，固定 RNE。Li 是未缩放的元素下标，FP64 的索引仍是 32 位。调用方应使用 vsetvl 返回的实际长度并准备足够的有效向量元素。单条指令仅处理一批，S3 上 FP32 最多 16 项、FP64 最多 8 项，零长度不发出融合指令。基础 V1 要求批内目标互异、自然对齐、位于 TCDM，不能依赖跨核原子更新。
+结果直接写回 X，函数返回 void。对每个活动元素执行 X[Li[k]] = fma(−alpha, Lx[k], X[Li[k]])，固定 RNE。Li 是未缩放的元素下标，FP64 的索引仍是 32 位。调用方应使用 vsetvl 返回的实际长度并准备足够的有效向量元素。单条指令仅处理一批，S3 上 FP32 最多 16×LMUL 项、FP64 最多 8×LMUL 项，零长度不发出融合指令。基础 V1 要求批内目标互异、自然对齐、位于 TCDM，不能依赖跨核原子更新。
 
 ## 向量参数入口的寄存器分配
 

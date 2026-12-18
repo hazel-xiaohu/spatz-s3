@@ -34,7 +34,7 @@ module spatz_controller
     input  logic gm_busy_i,
     output logic gm_start_o,
     output logic gm_wide_o,
-    output logic [4:0] gm_vl_o,
+    output logic [7:0] gm_vl_o,
     // Snitch Issue
     input  logic                                   issue_valid_i,
     output logic                                   issue_ready_o,
@@ -254,11 +254,25 @@ module spatz_controller
   wire gm_range = issue_req_i.data_op inside {riscv_instr::GMACS_RANGE};
   wire gm_token = gm_range || (issue_req_i.data_op inside {riscv_instr::GMACS_V1});
   assign gm_wide_o = gm_range ? issue_req_i.data_op[7] : (vtype_q.vsew == EW_64);
-  assign gm_vl_o = vl_q[4:0];
-  wire v1_ok = !vtype_q.vill && (vtype_q.vsew inside {EW_32, EW_64}) &&
-               vtype_q.vlmul == LMUL_1 && vl_q <= (gm_wide_o ? 8 : 16) &&
-               (vl_q == 0 || (issue_req_i.data_arga[1:0] == 0 &&
-                (!gm_wide_o || !issue_req_i.data_arga[2])));
+  // V1 consumes the architectural VL once. The local sequencer issues
+  // 512-bit slices; keep the eighth bit for e32,m8 with VL=128.
+  assign gm_vl_o = vl_q[7:0];
+  wire [1:0] gm_log = vtype_q.vlmul[1:0];
+  wire [7:0] gm_max = (gm_wide_o ? 8'd8 : 8'd16) << gm_log;
+  // Source groups must start on their natural boundaries. A naturally
+  // aligned power-of-two group in v0..v31 cannot wrap. Li is always u32,
+  // so e64 halves its EMUL (mf2 uses the low half of one register).
+  wire [2:0] coeff_mask = (3'b001 << gm_log) - 3'd1;
+  wire [2:0] index_mask = gm_wide_o ? (coeff_mask >> 1) : coeff_mask;
+  wire gm_groups_ok = !(|(issue_req_i.data_op[9:7] & coeff_mask)) &&
+                      !(|(issue_req_i.data_op[22:20] & index_mask));
+  wire v1_ok = !vtype_q.vill &&
+                  (vtype_q.vsew inside {EW_32, EW_64}) &&
+                  (vtype_q.vlmul inside {LMUL_1, LMUL_2, LMUL_4, LMUL_8}) &&
+                  gm_groups_ok &&
+                  vl_q <= gm_max &&
+                  (vl_q == 0 || (issue_req_i.data_arga[1:0] == 0 &&
+                   (!gm_wide_o || !issue_req_i.data_arga[2])));
 
   // Four-byte offsets into 128 KiB TCDM. Widen before adding lengths to
   // reject wrapping spans. Indexed X bounds remain a caller obligation.
