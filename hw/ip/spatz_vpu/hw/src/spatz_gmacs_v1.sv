@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// GMACS.V1: one unmasked RVV batch, four shared TCDM ports and four FPnew lanes.
-// S3 contract: VLEN=512, ELEN=64, LMUL=1, 32-bit unsigned element indices.
+// GMACS.V1: one unmasked RVV group, four shared TCDM ports and four FPnew lanes.
+// S3 contract: VLEN=512, ELEN=64, LMUL=1/2/4/8, 32-bit unsigned element indices.
 // For every active k: X[Li[k]] = fma(-alpha, Lx[k], X[Li[k]]).
-// The caller supplies distinct in-range indices within a batch. Separate batches
+// The caller supplies distinct in-range indices within one VL. Internal slices
 // are ordered by the final store acknowledgments, even for the same address.
 module spatz_gmacs_v1
   import spatz_pkg::*;
   #(parameter type req_t = logic, parameter type rsp_t = logic) (
     input  logic clk_i, rst_ni,
     input  logic start_i, fp64_i,
-    input  logic [4:0] vl_i, index_reg_i, coeff_reg_i,
+    input  logic [7:0] vl_i,
+    input  logic [4:0] index_reg_i, coeff_reg_i,
     input  logic [31:0] base_i,
     input  logic [63:0] alpha_i,
     output logic busy_o, done_o, fp64_o,
@@ -31,7 +32,7 @@ module spatz_gmacs_v1
     input  logic [3:0] rsp_valid_i,
 
     // B and C feed existing FPnew FMADD units. The result FIFOs below are
-    // dimensioned for a whole command, so FPnew output never needs to stall.
+    // dimensioned for one internal slice, so FPnew output never needs to stall.
     output logic [3:0][63:0] coeff_o, x_o,
     output logic [3:0] mac_valid_o,
     input  logic [3:0] mac_ready_i, result_valid_i,
@@ -42,13 +43,25 @@ module spatz_gmacs_v1
   logic [4:0] vl_q;
   logic [31:0] base_q;
   logic [63:0] alpha_q;
-  logic [1:0][4:0] src_q;
+  // Address of the first 256-bit VRF word of each current slice.
+  // The Li and Lx streams advance independently for double precision.
+  vrf_addr_t [1:0] src_q;
+  logic [7:0] left_q;
+  function automatic logic [4:0] slice_vl(input logic [7:0] n, input logic wide);
+    return n > (wide ? 8'd8 : 8'd16) ? (wide ? 5'd8 : 5'd16) : n[4:0];
+  endfunction
   logic [1:0][1:0] words_q;
   logic [1:0][1:0][255:0] src_data_q;
   logic [3:0] drained;
 
   assign busy_o  = active_q;
-  assign done_o  = active_q && (&drained);
+  // No prefetch or overlap. Reuse the four slots per lane only once
+  // every Scatter response of this slice has been observed. One busy
+  // reservation and one completion cover the entire LMUL group.
+  wire [7:0] rest = left_q - {3'b0,vl_q};
+  wire boundary = active_q && (&drained);
+  wire advance = boundary && (rest != 0);
+  assign done_o  = boundary && (rest == 0);
   assign fp64_o  = wide_q;
   assign alpha_o = alpha_q;
 
@@ -58,7 +71,7 @@ module spatz_gmacs_v1
   for (genvar s = 0; s < 2; s++) begin : gen_sources
     wire second_word = vl_q > ((s == 1 && wide_q) ? 5'd4 : 5'd8);
     assign re_o[s] = active_q && (words_q[s] < (second_word ? 2'd2 : 2'd1));
-    assign raddr_o[s] = {src_q[s], words_q[s][0]};
+    assign raddr_o[s] = src_q[s] + vrf_addr_t'(words_q[s][0]);
   end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -66,6 +79,7 @@ module spatz_gmacs_v1
       active_q <= 1'b0;
       wide_q   <= 1'b0;
       vl_q     <= '0;
+      left_q   <= '0;
       base_q   <= '0;
       alpha_q  <= '0;
       src_q    <= '0;
@@ -73,11 +87,21 @@ module spatz_gmacs_v1
     end else if (start_i) begin
       active_q <= 1'b1;
       wide_q   <= fp64_i;
-      vl_q     <= vl_i;
+      vl_q     <= slice_vl(vl_i, fp64_i);
+      left_q   <= vl_i;
       base_q   <= base_i;
       alpha_q  <= alpha_i;
-      src_q    <= {coeff_reg_i, index_reg_i};
+      src_q[0] <= {index_reg_i,1'b0};
+      src_q[1] <= {coeff_reg_i,1'b0};
       words_q  <= '0;
+    end else if (advance) begin
+      // Every non-final slice spans a full Lx register. Eight u32
+      // indices for e64 span only ONE 256-bit word (even or odd).
+      src_q[0] <= src_q[0] + (wide_q ? 6'd1 : 6'd2);
+      src_q[1] <= src_q[1] + 6'd2;
+      words_q  <= '0;
+      left_q   <= rest;
+      vl_q     <= slice_vl(rest, wide_q);
     end else begin
       if (done_o) active_q <= 1'b0;
       for (int s = 0; s < 2; s++)
@@ -95,7 +119,7 @@ module spatz_gmacs_v1
   end
 
   for (genvar p = 0; p < 4; p++) begin : gen_lane
-    // Element k = 4*row + p. The maximum VL is 16, hence four entries
+    // Element k = 4*row + p. The maximum slice VL is 16, hence four entries
     // per lane. All cursors count completed handshakes and can reach four.
     logic [2:0] rd_q, rx_q, mac_q, prod_q, wr_q, ack_q;
     logic [3:0][31:0] addr_q;
@@ -161,7 +185,7 @@ module spatz_gmacs_v1
       if (!rst_ni) begin
         rd_q <= '0; rx_q <= '0; mac_q <= '0;
         prod_q <= '0; wr_q <= '0; ack_q <= '0;
-      end else if (start_i) begin
+      end else if (start_i || advance) begin
         rd_q <= '0; rx_q <= '0; mac_q <= '0;
         prod_q <= '0; wr_q <= '0; ack_q <= '0;
       end else if (active_q) begin
@@ -178,6 +202,8 @@ module spatz_gmacs_v1
 
 `ifndef SYNTHESIS
     always @(posedge clk_i) if (rst_ni && active_q) begin
+      assert (vl_q != 0 && vl_q == slice_vl(left_q,wide_q));
+      assert (!advance || (!done_o && !req_valid_o[p] && ack_q == rd_q));
       assert (ack_q <= wr_q && wr_q <= prod_q && prod_q <= mac_q &&
               mac_q <= rx_q && rx_q <= rd_q && rd_q <= 4);
       assert (!rsp_valid_i[p] || got_rd || got_wr);

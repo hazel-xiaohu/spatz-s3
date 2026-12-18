@@ -1,5 +1,7 @@
 # Spatz S3 + GmacS V1
 
+[整数 LMUL 的使用与验证](v1/lmul/README.md) · [KLU 实测结果](v1/lmul/results/README.md)
+
 本分支基于原生 S3 的提交 `2eff86a`，加入基础融合指令。请先阅读 [指令定义与验证](v1/README.md)、[优化的 C intrinsic](v1/INTRINSICS.md) 和 [逐文件修改清单](v1/CHANGES.md)。以下综合数据及 s3/results 均为历史基线，未包含 GmacS V1 的面积或时序。
 
 本仓库保存完整 Spatz 硬件源码快照。基于 Spatz 2972061d 与 Spatz VPU 3e39bfef，采用 S1_keep_div 的浮点流水配置和 S3 的 VSLDU 组合逻辑。处理器采用 RV32，VLEN 为 512 位，ELEN 为 64 位，有 4 个浮点单元和 4 个 64 位存储端口。

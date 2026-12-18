@@ -154,7 +154,7 @@ f185ea1cede14530b3a98cf4a6781273845fd51a8f0174d0b0f4be70f02e224c  hw/ip/spatz_vp
 9e278c4dfc7a3840ff4e7737ec2b6518ebe7da48eefce3cf7bddff5b0eeb3fdd  hw/ip/spatz_vpu/hw/src/spatz_vlsu.sv
 b8561c311b330cff473446f6eb12b3e82df43eec6380cb219b8b3fab1bae3cf8  hw/ip/spatz_vpu/hw/src/spatz_vrf.sv
 29a073624b4b034b16913e2f4623924df555d64d6fa0b546c8292d3a9de0f2db  hw/ip/spatz_vpu/hw/src/spatz_vsldu.sv
-9924dcaf0cf0dc5b171ff7949654becd752239610eef893ce9c4841f46a9d41e  hw/ip/spatz_vpu/hw/src/spatz_controller.sv
-a899961745e2a9f9c078a19baea29d4f2a077697d9029ef3d194fb5f1801b390  hw/ip/spatz_vpu/hw/src/spatz_gmacs_v1.sv
-3cf00ad9d9ff6e5384b18bb93e578938f30195d7dff42f0516268ed4455a322c  hw/ip/spatz_vpu/hw/src/spatz.sv
+435c68c002c2441dce4d4786a35a02a02a16dd6ec7787f4f38f143f8ab8cdcc8  hw/ip/spatz_vpu/hw/src/spatz_controller.sv
+ca512ae5b57d9fe597449aa2799b59554a8d27240751e7b54fab494584eb0bb8  hw/ip/spatz_vpu/hw/src/spatz_gmacs_v1.sv
+2ccb7d067d007c0b530fbf67caa21768590b8ef09df2f3e16cc9a5ab4e5a2e1b  hw/ip/spatz_vpu/hw/src/spatz.sv
 653237a68dd510d97b7345656020b7f54bccfcd757e2502edec53a6b7c1c8081  s3/synth/top.sv

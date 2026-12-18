@@ -156,7 +156,7 @@ module spatz import spatz_pkg::*; import rvv_pkg::*; import fpnew_pkg::*; #(
   // GMACS.V1 admission and shared FPnew links. The compiler-visible unit
   // is a single memory operation. No architectural vector result is allocated.
   logic gm_busy, gm_start, gm_done, gm_wide, gm_wide_req;
-  logic [4:0] gm_vl;
+  logic [7:0] gm_vl; // Architectural VL through e32,m8 (128).
   logic [63:0] gm_alpha;
   logic [3:0][63:0] gm_b, gm_c, gm_result;
   logic [3:0] gm_mac_valid, gm_mac_ready, gm_result_valid;
