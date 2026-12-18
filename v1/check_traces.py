@@ -12,7 +12,8 @@ work = Path(sys.argv[1]).resolve()
 pair = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None
 cases = {'fp32': 34, 'fp64': 18, 'fp32-banks': 34, 'fp64-banks': 18,
          'mixed': 16, 'kernel32': 3, 'kernel64': 5,
-         'illegal-ew16': 0, 'illegal-lmul': 0, 'illegal-unaligned': 0}
+         'illegal-ew16': 0, 'illegal-odd-coeff': 0, 'illegal-fractional': 0, 'illegal-unaligned': 0,
+         'illegal-idx32': 0, 'illegal-idx64': 0, 'illegal-coeff64': 0}
 mask, match = 0x0600707f, 0x0400407b
 
 
@@ -85,7 +86,10 @@ def verify(name, count):
         if name.startswith('fp'):
             checked = audit_batch(name, req, writes)
     else:
-        require('[Illegal Instruction Core 1]' in log and 'Data: 7c88c4fb' in log
+        idx, coeff = {'illegal-idx32': (12,16), 'illegal-idx64': (10,16),
+                      'illegal-coeff64': (12,20)}.get(name,(8,9))
+        word = match | (15 << 27) | (idx << 20) | (17 << 15) | (coeff << 7)
+        require('[Illegal Instruction Core 1]' in log and f'Data: {word:08x}' in log
                 and not req and not writes, (name, log))
     return [name, 'success' if count else 'expected illegal', count, checked, len(writes)]
 

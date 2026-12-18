@@ -1,4 +1,6 @@
-# Spatz S3 + GmacS V3.1 Range
+# Spatz S3 + GmacS V3.1 Range + V1 LMUL 1/2/4/8
+
+[LMUL 使用说明与 KLU 测量方法](v1/lmul/README.md) · [更新窗口](v1/lmul/results/samples.csv) · [完整 KLU](v1/lmul/results/full.csv)
 
 V3.1 基于 V3 的 Li/Lx 双缓冲。四路 Scatter 全部确认且预取数据齐备时，在最后一笔 ACK 的采样边沿交换缓冲区。下一批 Gather 最早在次周期发出。沿用 [Range 指令及验证](v2/README.md) 和 [C 接口](v2/gmacs_range.h)，V2 程序可直接运行。
 
